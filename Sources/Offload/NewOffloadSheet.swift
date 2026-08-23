@@ -1,0 +1,218 @@
+import AppKit
+import CopyEngineKit
+import LibraryKit
+import SwiftUI
+
+/// A flattened, indented folder-tree entry for the "Library folder" picker.
+private struct FolderPickerEntry: Identifiable, Hashable {
+    let id: String
+    let displayName: String
+}
+
+/// The "Offload…" sheet: pick a source, zero-or-more destinations (offload
+/// mode) or none (index mode), a label, and a library folder, then create +
+/// start the job. Single-form layout, per the milestone's "single form is
+/// fine" note.
+struct NewOffloadSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var source: URL?
+    @State private var selectedVolume: URL?
+    @State private var destinations: [URL] = []
+    @State private var label = ""
+    @State private var lastAutoLabel = ""
+    @State private var targetFolderId = LibraryBundle.rootFolderID
+    @State private var mode: JobMode = .offload
+    @State private var folderEntries: [FolderPickerEntry] = []
+    @State private var isSubmitting = false
+
+    private let mountedVolumes = Self.loadMountedVolumes()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("New Offload").font(.title2.weight(.semibold))
+
+            Form {
+                sourceSection
+                Picker("Mode", selection: $mode) {
+                    Text("Copy to destinations (offload)").tag(JobMode.offload)
+                    Text("Index in place (no copy)").tag(JobMode.index)
+                }
+                .pickerStyle(.radioGroup)
+
+                if mode == .offload {
+                    destinationsSection
+                }
+
+                TextField("Label", text: $label)
+
+                Picker("Library folder", selection: $targetFolderId) {
+                    ForEach(folderEntries) { entry in
+                        Text(entry.displayName).tag(entry.id)
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button(mode == .offload ? "Start Offload" : "Start Indexing") { submit() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSubmit || isSubmitting)
+            }
+        }
+        .padding(20)
+        .frame(width: 520, height: 520)
+        .onAppear(perform: loadFolderTree)
+        .onChange(of: source) {
+            if let source { updateLabelIfDefault(newSource: source) }
+        }
+    }
+
+    private var canSubmit: Bool {
+        guard source != nil else { return false }
+        if mode == .offload, destinations.isEmpty { return false }
+        return !label.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    // MARK: Source
+
+    private var sourceSection: some View {
+        Section("Source") {
+            Picker("Volume", selection: $selectedVolume) {
+                Text("Choose…").tag(Optional<URL>.none)
+                ForEach(mountedVolumes, id: \.self) { volume in
+                    Text(Self.volumeDisplayName(volume)).tag(Optional(volume))
+                }
+            }
+            .onChange(of: selectedVolume) {
+                if let selectedVolume { source = selectedVolume }
+            }
+
+            HStack {
+                Button("Choose Folder…") { chooseSourceFolder() }
+                Text(source?.path ?? "No source selected")
+                    .foregroundStyle(source == nil ? .secondary : .primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+
+    private func chooseSourceFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Source"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        selectedVolume = nil
+        source = url
+    }
+
+    // MARK: Destinations
+
+    private var destinationsSection: some View {
+        Section("Destinations") {
+            ForEach(destinations, id: \.self) { destination in
+                HStack {
+                    Text(destination.path).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("Remove") { destinations.removeAll { $0 == destination } }
+                }
+            }
+            Button("Add Destination…") { addDestination() }
+        }
+    }
+
+    private func addDestination() {
+        let panel = NSOpenPanel()
+        panel.title = "Add Destination"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls where !destinations.contains(url) {
+            destinations.append(url)
+        }
+    }
+
+    // MARK: Label default
+
+    private func updateLabelIfDefault(newSource: URL) {
+        let newDefault = Self.defaultLabel(for: newSource)
+        if label.isEmpty || label == lastAutoLabel {
+            label = newDefault
+        }
+        lastAutoLabel = newDefault
+    }
+
+    private static func defaultLabel(for source: URL) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        return "\(source.lastPathComponent) \(formatter.string(from: Date()))"
+    }
+
+    // MARK: Library folder tree
+
+    private func loadFolderTree() {
+        guard let queries = model.queries, let root = try? queries.folderTree() else {
+            folderEntries = [FolderPickerEntry(id: LibraryBundle.rootFolderID, displayName: "Library")]
+            return
+        }
+        folderEntries = flatten(root, depth: 0)
+        // Per spec: default root, regardless of whatever folder happens to be
+        // selected in the Project Library tab.
+        targetFolderId = LibraryBundle.rootFolderID
+    }
+
+    private func flatten(_ node: FolderNode, depth: Int) -> [FolderPickerEntry] {
+        var result = [
+            FolderPickerEntry(id: node.folder.id, displayName: String(repeating: "  ", count: depth) + node.folder.name),
+        ]
+        for sub in node.subfolders {
+            result.append(contentsOf: flatten(sub, depth: depth + 1))
+        }
+        return result
+    }
+
+    // MARK: Mounted volumes
+
+    private static func loadMountedVolumes() -> [URL] {
+        FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: [.volumeNameKey, .volumeIsRemovableKey],
+            options: [.skipHiddenVolumes]
+        ) ?? []
+    }
+
+    private static func volumeDisplayName(_ url: URL) -> String {
+        (try? url.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? url.lastPathComponent
+    }
+
+    // MARK: Submit
+
+    private func submit() {
+        guard let engine = model.engine, let source else { return }
+        isSubmitting = true
+        Task {
+            do {
+                let jobId = try await engine.createJob(
+                    source: source,
+                    destinations: mode == .offload ? destinations : [],
+                    label: label,
+                    targetFolderId: targetFolderId,
+                    mode: mode
+                )
+                try await engine.start(jobId: jobId)
+                model.selectedTab = .transfer
+                dismiss()
+            } catch {
+                model.presentError(error)
+            }
+            isSubmitting = false
+        }
+    }
+}

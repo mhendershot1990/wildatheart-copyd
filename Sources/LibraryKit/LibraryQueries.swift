@@ -394,13 +394,50 @@ public struct LibraryQueries: Sendable {
     }
 
     public func jobHistory(limit: Int) throws -> [CopyJobRecord] {
+        try dbPool.read { db in try Self.fetchJobHistory(db, limit: limit) }
+    }
+
+    /// A `ValueObservation` that tracks the same fetch as `jobHistory(limit:)`.
+    /// Added for the Transfer view's live-updating history pane; reuses the
+    /// exact fetch `jobHistory` already had, so no new fetch logic here.
+    public func observeJobHistory(limit: Int) -> ValueObservation<ValueReducers.Fetch<[CopyJobRecord]>> {
+        ValueObservation.tracking { db in try Self.fetchJobHistory(db, limit: limit) }
+    }
+
+    private static func fetchJobHistory(_ db: Database, limit: Int) throws -> [CopyJobRecord] {
+        try CopyJobRecord
+            .filter(terminalJobStates.contains(Column("state")))
+            .order(Column("createdAt").desc)
+            .limit(limit)
+            .fetchAll(db)
+    }
+
+    /// A job's destination roots, in creation order. Used by the Transfer
+    /// view's job-detail pane and by "Re-run" (to recreate the same fan-out).
+    public func destinations(jobId: String) throws -> [CopyDestinationRecord] {
         try dbPool.read { db in
-            try CopyJobRecord
-                .filter(terminalJobStates.contains(Column("state")))
-                .order(Column("createdAt").desc)
-                .limit(limit)
-                .fetchAll(db)
+            try CopyDestinationRecord.filter(Column("jobId") == jobId).order(Column("id")).fetchAll(db)
         }
+    }
+
+    /// Count of a job's tasks that have a recorded source hash (i.e. have at
+    /// least started copying/verifying), for the Transfer view's hash-summary
+    /// line ("N of M hashed").
+    public func hashedTaskCount(jobId: String) throws -> Int {
+        try dbPool.read { db in
+            try CopyTaskRecord
+                .filter(Column("jobId") == jobId)
+                .filter(Column("sourceXXH64") != nil)
+                .fetchCount(db)
+        }
+    }
+
+    // MARK: Assets by id
+
+    /// A single asset by id, or `nil` if it no longer exists. Used by
+    /// "Re-run" to resolve a job's target folder from its `assetId`.
+    public func asset(id: String) throws -> AssetRecord? {
+        try dbPool.read { db in try AssetRecord.fetchOne(db, key: id) }
     }
 
     /// Keyset-paginated tasks for a job, optionally filtered by state.

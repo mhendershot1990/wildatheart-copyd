@@ -468,4 +468,51 @@ final class LibraryKitTests: XCTestCase {
 
         XCTAssertEqual(try queries.verifiedInstanceCounts(fileIds: []), [:])
     }
+
+    // MARK: 10. destinations(jobId:) + hashedTaskCount(jobId:) + asset(id:)
+
+    func testDestinationsHashedTaskCountAndAssetLookup() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let asset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Card 1")
+        try insert(asset, in: bundle.dbPool)
+
+        let job = CopyJobRecord(
+            id: UUID().uuidString, createdAt: Date(), label: "Job", state: .running,
+            mode: .offload, sourcePath: "/Volumes/Card1", assetId: asset.id
+        )
+        try insert(job, in: bundle.dbPool)
+
+        let dest1 = CopyDestinationRecord(id: UUID().uuidString, jobId: job.id, rootPath: "/Volumes/Dest1")
+        let dest2 = CopyDestinationRecord(id: UUID().uuidString, jobId: job.id, rootPath: "/Volumes/Dest2")
+        try insert(dest1, in: bundle.dbPool)
+        try insert(dest2, in: bundle.dbPool)
+
+        let fetchedDestinations = try queries.destinations(jobId: job.id)
+        XCTAssertEqual(Set(fetchedDestinations.map(\.rootPath)), ["/Volumes/Dest1", "/Volumes/Dest2"])
+        XCTAssertTrue(try queries.destinations(jobId: "nonexistent-job").isEmpty)
+
+        // 2 of 3 tasks have a recorded source hash; the third is still pending.
+        let hashedTask1 = CopyTaskRecord(
+            id: UUID().uuidString, jobId: job.id, sourcePath: "/Volumes/Card1/a.mov",
+            relativePath: "a.mov", sizeBytes: 1000, state: .done, sourceXXH64: "aaaa"
+        )
+        let hashedTask2 = CopyTaskRecord(
+            id: UUID().uuidString, jobId: job.id, sourcePath: "/Volumes/Card1/b.mov",
+            relativePath: "b.mov", sizeBytes: 1000, state: .verifying, sourceXXH64: "bbbb"
+        )
+        let unhashedTask = CopyTaskRecord(
+            id: UUID().uuidString, jobId: job.id, sourcePath: "/Volumes/Card1/c.mov",
+            relativePath: "c.mov", sizeBytes: 1000, state: .pending
+        )
+        for task in [hashedTask1, hashedTask2, unhashedTask] { try insert(task, in: bundle.dbPool) }
+
+        XCTAssertEqual(try queries.hashedTaskCount(jobId: job.id), 2)
+
+        let fetchedAsset = try queries.asset(id: asset.id)
+        XCTAssertEqual(fetchedAsset?.id, asset.id)
+        XCTAssertEqual(fetchedAsset?.name, "Card 1")
+        XCTAssertNil(try queries.asset(id: "nonexistent-asset"))
+    }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import CopyEngineKit
 import Foundation
 import LibraryKit
 import Observation
@@ -33,7 +34,25 @@ final class AppModel {
     private(set) var bundle: LibraryBundle?
     private(set) var queries: LibraryQueries?
 
+    /// The engine driving offload/index jobs for the currently open library.
+    /// Created (with default config) when a library opens; dropped on close —
+    /// `CopyEngine` has no explicit shutdown API, so releasing the only
+    /// reference is the simplest correct teardown for v1 (any job it was
+    /// mid-way through stays exactly where M4's crash-recovery design already
+    /// expects an interrupted job to be found on next open).
+    private(set) var engine: CopyEngine?
+
     var libraryName: String { bundle?.name ?? "No Library" }
+
+    // MARK: Crash-recovery prompt
+
+    /// Ids returned by `recoverInterruptedJobs()` right after opening a
+    /// library, if any — drives the "Jobs were interrupted. Resume now?" sheet.
+    var interruptedJobIds: [String] = []
+
+    // MARK: New offload sheet
+
+    var showNewOffloadSheet = false
 
     // MARK: Recents
 
@@ -107,14 +126,48 @@ final class AppModel {
     func closeLibrary() {
         bundle = nil
         queries = nil
+        engine = nil
+        interruptedJobIds = []
         resetSelection()
     }
 
     private func setBundle(_ bundle: LibraryBundle) {
         self.bundle = bundle
         self.queries = LibraryQueries(dbPool: bundle.dbPool)
+        let engine = CopyEngine(bundle: bundle)
+        self.engine = engine
         resetSelection()
         addToRecents(bundle.bundleURL.path)
+
+        // `recoverInterruptedJobs` is synchronous work on the engine actor, but
+        // any cross-actor call from a non-isolated context is awaited — hence
+        // the detached task rather than blocking `setBundle` itself.
+        Task { await self.checkForInterruptedJobs(engine: engine) }
+    }
+
+    private func checkForInterruptedJobs(engine: CopyEngine) async {
+        guard let ids = try? await engine.recoverInterruptedJobs(), !ids.isEmpty else { return }
+        // Guard against a library switch racing ahead of this recovery check.
+        guard self.engine === engine else { return }
+        interruptedJobIds = ids
+    }
+
+    /// "Resume All" from the crash-recovery prompt.
+    func resumeAllInterruptedJobs() {
+        guard let engine else { return }
+        let ids = interruptedJobIds
+        interruptedJobIds = []
+        Task {
+            for id in ids {
+                try? await engine.resume(jobId: id)
+            }
+        }
+    }
+
+    /// "Later" from the crash-recovery prompt: leaves the jobs `.paused`,
+    /// resumable later from the Transfer view's active-jobs list.
+    func dismissInterruptedJobsPrompt() {
+        interruptedJobIds = []
     }
 
     private func resetSelection() {

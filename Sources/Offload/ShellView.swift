@@ -1,18 +1,54 @@
+import LibraryKit
 import SwiftUI
 
-/// The top persistent pane (library name, "Offload…" stub button, active-job
-/// progress placeholder, and the tab switcher) plus whichever tab's content
-/// is showing below it. The top pane itself never changes across tabs.
+/// The top persistent pane (library name, "Offload…" button, active-job
+/// indicator, and the tab switcher) plus whichever tab's content is showing
+/// below it. The top pane itself never changes across tabs.
 struct ShellView: View {
     @Environment(AppModel.self) private var model
 
+    /// Lives for as long as a library is open (independent of which tab is
+    /// selected) so the top bar's compact "N job(s)" indicator stays live
+    /// even while the Transfer tab — which owns its own, tab-scoped
+    /// `TransferViewModel` — isn't on screen.
+    @State private var activeJobsIndicator = LiveQuery<[CopyJobRecord]>()
+
     var body: some View {
         VStack(spacing: 0) {
-            TopBar()
+            TopBar(activeJobsIndicator: activeJobsIndicator)
             Divider()
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .onAppear(perform: startObserving)
+        .onDisappear { activeJobsIndicator.stop() }
+        .sheet(isPresented: Bindable(model).showNewOffloadSheet) {
+            NewOffloadSheet()
+        }
+        .alert(
+            "Jobs Were Interrupted",
+            isPresented: interruptedPromptPresented
+        ) {
+            Button("Resume All") { model.resumeAllInterruptedJobs() }
+            Button("Later", role: .cancel) { model.dismissInterruptedJobsPrompt() }
+        } message: {
+            Text(
+                "\(model.interruptedJobIds.count) job\(model.interruptedJobIds.count == 1 ? "" : "s") " +
+                "didn't finish before the app last closed. Resume now?"
+            )
+        }
+    }
+
+    private var interruptedPromptPresented: Binding<Bool> {
+        Binding(
+            get: { !model.interruptedJobIds.isEmpty },
+            set: { isPresented in if !isPresented { model.dismissInterruptedJobsPrompt() } }
+        )
+    }
+
+    private func startObserving() {
+        guard let bundle = model.bundle, let queries = model.queries else { return }
+        activeJobsIndicator.start(queries.observeActiveJobs(), in: bundle.dbPool) { model.presentError($0) }
     }
 
     @ViewBuilder
@@ -21,28 +57,35 @@ struct ShellView: View {
         case .library:
             ProjectLibraryView()
         case .transfer:
-            Text("Transfer view — Milestone 7")
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            TransferView()
         }
     }
 }
 
 private struct TopBar: View {
     @Environment(AppModel.self) private var model
+    let activeJobsIndicator: LiveQuery<[CopyJobRecord]>
 
     var body: some View {
         HStack(spacing: 12) {
             Text(model.libraryName)
                 .font(.headline)
 
-            Button("Offload…") {}
-                .disabled(true)
-                .help("Coming in Transfer view")
+            Button("Offload…") { model.showNewOffloadSheet = true }
+                .disabled(model.queries == nil || model.engine == nil)
 
-            // Compact active-job progress placeholder — wired up in a later
-            // milestone once the engine is connected to the UI.
-            EmptyView()
+            let runningCount = (activeJobsIndicator.value ?? []).filter { $0.state == .running }.count
+            if runningCount > 0 {
+                Button {
+                    model.selectedTab = .transfer
+                } label: {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("\(runningCount) job\(runningCount == 1 ? "" : "s")")
+                    }
+                }
+                .buttonStyle(.plain)
+            }
 
             Spacer()
 
