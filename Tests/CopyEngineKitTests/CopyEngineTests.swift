@@ -1,0 +1,262 @@
+import XCTest
+import GRDB
+import LibraryKit
+@testable import CopyEngineKit
+
+final class CopyEngineTests: XCTestCase {
+    // MARK: - Fixtures / helpers
+
+    private func makeTempDir() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func makeBundle() throws -> LibraryBundle {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("offloadlib")
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return try LibraryBundle.create(at: url)
+    }
+
+    /// Every `.copying` temp file anywhere under `root`, recursively.
+    private func findCopyingFiles(under root: URL) -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        var found: [URL] = []
+        for case let url as URL in enumerator where url.pathExtension == "copying" {
+            found.append(url)
+        }
+        return found
+    }
+
+    private func tasks(for jobId: String, in bundle: LibraryBundle) throws -> [CopyTaskRecord] {
+        try bundle.dbPool.read { db in
+            try CopyTaskRecord.filter(Column("jobId") == jobId).fetchAll(db)
+        }
+    }
+
+    private func taskDestinations(taskId: String, in bundle: LibraryBundle) throws -> [CopyTaskDestinationRecord] {
+        try bundle.dbPool.read { db in
+            try CopyTaskDestinationRecord.filter(Column("taskId") == taskId).fetchAll(db)
+        }
+    }
+
+    private func job(_ jobId: String, in bundle: LibraryBundle) throws -> CopyJobRecord? {
+        try bundle.dbPool.read { db in try CopyJobRecord.fetchOne(db, key: jobId) }
+    }
+
+    private func destinations(for jobId: String, in bundle: LibraryBundle) throws -> [CopyDestinationRecord] {
+        try bundle.dbPool.read { db in
+            try CopyDestinationRecord.filter(Column("jobId") == jobId).fetchAll(db)
+        }
+    }
+
+    private func files(assetId: String, in bundle: LibraryBundle) throws -> [FileRecord] {
+        try bundle.dbPool.read { db in
+            try FileRecord.filter(Column("assetId") == assetId).fetchAll(db)
+        }
+    }
+
+    private func fileInstances(fileId: String, in bundle: LibraryBundle) throws -> [FileInstanceRecord] {
+        try bundle.dbPool.read { db in
+            try FileInstanceRecord.filter(Column("fileId") == fileId).fetchAll(db)
+        }
+    }
+
+    // MARK: 1. Happy path (also covers zero-byte file, test 3)
+
+    func testHappyPathOffloadTwoDestinations() async throws {
+        let sourceParent = try makeTempDir()
+        let layout = try FixtureCard.make(in: sourceParent)
+
+        let dest1 = try makeTempDir().appendingPathComponent("dest1", isDirectory: true)
+        let dest2 = try makeTempDir().appendingPathComponent("dest2", isDirectory: true)
+
+        let bundle = try makeBundle()
+        let engine = CopyEngine(bundle: bundle)
+
+        let jobId = try await engine.createJob(
+            source: layout.rootURL,
+            destinations: [dest1, dest2],
+            label: "Happy path",
+            targetFolderId: LibraryBundle.rootFolderID,
+            mode: .offload
+        )
+
+        try await engine.start(jobId: jobId)
+
+        guard let finishedJob = try job(jobId, in: bundle) else {
+            return XCTFail("job vanished")
+        }
+        XCTAssertEqual(finishedJob.state, .completed)
+        XCTAssertNil(finishedJob.errorSummary)
+        XCTAssertEqual(finishedJob.filesDone, layout.mediaRelativePaths.count)
+        XCTAssertEqual(finishedJob.bytesDone, finishedJob.bytesTotal)
+
+        let allTasks = try tasks(for: jobId, in: bundle)
+        XCTAssertEqual(allTasks.count, layout.mediaRelativePaths.count)
+        XCTAssertTrue(allTasks.allSatisfy { $0.state == .done }, "every task must be done")
+
+        // Byte-identical copies at both destinations, plus verified fileInstance rows.
+        for task in allTasks {
+            let path1 = dest1.appendingPathComponent(task.relativePath).path
+            let path2 = dest2.appendingPathComponent(task.relativePath).path
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path1), "missing at dest1: \(task.relativePath)")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path2), "missing at dest2: \(task.relativePath)")
+            XCTAssertTrue(
+                FileManager.default.contentsEqual(atPath: task.sourcePath, andPath: path1),
+                "dest1 copy differs from source for \(task.relativePath)"
+            )
+            XCTAssertTrue(
+                FileManager.default.contentsEqual(atPath: task.sourcePath, andPath: path2),
+                "dest2 copy differs from source for \(task.relativePath)"
+            )
+
+            let ctds = try taskDestinations(taskId: task.id, in: bundle)
+            XCTAssertEqual(ctds.count, 2)
+            XCTAssertTrue(ctds.allSatisfy { $0.state == .verified })
+
+            guard let fileId = task.fileId,
+                  let file = try await bundle.dbPool.read({ db in try FileRecord.fetchOne(db, key: fileId) }) else {
+                return XCTFail("task has no linked file: \(task.relativePath)")
+            }
+            XCTAssertEqual(file.xxh64, task.sourceXXH64, "file.xxh64 must equal task.sourceXXH64")
+            XCTAssertNotNil(file.hashedAt)
+
+            let instances = try fileInstances(fileId: fileId, in: bundle)
+            XCTAssertEqual(instances.count, 2, "one fileInstance per destination for \(task.relativePath)")
+            XCTAssertTrue(instances.allSatisfy { $0.status == .verified })
+            XCTAssertEqual(Set(instances.map(\.rootPath)), Set([dest1.path, dest2.path]))
+        }
+
+        // Zero-byte file explicitly: known empty-input XXH64 digest.
+        guard let emptyTask = allTasks.first(where: { $0.relativePath.hasSuffix("empty.mov") }) else {
+            return XCTFail("fixture must contain empty.mov")
+        }
+        XCTAssertEqual(emptyTask.sourceXXH64, "ef46db3751d8e999")
+        XCTAssertEqual(emptyTask.sizeBytes, 0)
+
+        // No .copying temp files left anywhere.
+        XCTAssertTrue(findCopyingFiles(under: dest1).isEmpty)
+        XCTAssertTrue(findCopyingFiles(under: dest2).isEmpty)
+    }
+
+    // MARK: 2. Corruption at one destination
+
+    func testCorruptionAtOneDestinationFailsThatTaskOnly() async throws {
+        let sourceParent = try makeTempDir()
+        let layout = try FixtureCard.make(in: sourceParent)
+
+        let dest1 = try makeTempDir().appendingPathComponent("dest1", isDirectory: true)
+        let dest2 = try makeTempDir().appendingPathComponent("dest2", isDirectory: true)
+
+        let corruptedRelativePath = "A001/CLIP/clip0.mov"
+        let corruptedAbsolutePath = dest2.appendingPathComponent(corruptedRelativePath).path
+
+        let bundle = try makeBundle()
+        let hook: @Sendable (URL) -> Void = { fileURL in
+            guard fileURL.path == corruptedAbsolutePath else { return }
+            guard let handle = try? FileHandle(forWritingTo: fileURL) else { return }
+            defer { try? handle.close() }
+            try? handle.seek(toOffset: 0)
+            handle.write(Data([0xFF]))
+        }
+        let engine = CopyEngine(bundle: bundle, config: CopyEngineConfig(preVerifyHook: hook))
+
+        let jobId = try await engine.createJob(
+            source: layout.rootURL,
+            destinations: [dest1, dest2],
+            label: "Corruption",
+            targetFolderId: LibraryBundle.rootFolderID,
+            mode: .offload
+        )
+
+        try await engine.start(jobId: jobId)
+
+        guard let finishedJob = try job(jobId, in: bundle) else {
+            return XCTFail("job vanished")
+        }
+        XCTAssertEqual(finishedJob.state, .failed)
+        XCTAssertEqual(finishedJob.errorSummary, "1 of \(layout.mediaRelativePaths.count) files failed")
+
+        let allTasks = try tasks(for: jobId, in: bundle)
+        guard let corruptedTask = allTasks.first(where: { $0.relativePath == corruptedRelativePath }) else {
+            return XCTFail("missing corrupted task")
+        }
+        XCTAssertEqual(corruptedTask.state, .failed)
+        XCTAssertNotNil(corruptedTask.errorMessage)
+
+        let destinationRows = try destinations(for: jobId, in: bundle)
+        guard let dest1Row = destinationRows.first(where: { $0.rootPath == dest1.path }),
+              let dest2Row = destinationRows.first(where: { $0.rootPath == dest2.path }) else {
+            return XCTFail("missing destination rows")
+        }
+        let ctds = try taskDestinations(taskId: corruptedTask.id, in: bundle)
+        let ctdByDest = Dictionary(uniqueKeysWithValues: ctds.map { ($0.destinationId, $0) })
+        XCTAssertEqual(ctdByDest[dest1Row.id]?.state, .verified, "uncorrupted destination should still verify")
+        XCTAssertEqual(ctdByDest[dest2Row.id]?.state, .failed, "corrupted destination must fail verification")
+
+        // No fileInstance rows for the failed task, even though dest1 verified fine —
+        // task-level failure is final regardless of any single destination's result.
+        if let fileId = corruptedTask.fileId {
+            XCTAssertTrue(try fileInstances(fileId: fileId, in: bundle).isEmpty)
+        }
+
+        // Every other task must be done and fully verified.
+        let otherTasks = allTasks.filter { $0.id != corruptedTask.id }
+        XCTAssertEqual(otherTasks.count, layout.mediaRelativePaths.count - 1)
+        for task in otherTasks {
+            XCTAssertEqual(task.state, .done, "unaffected task \(task.relativePath) must be done")
+            let taskCtds = try taskDestinations(taskId: task.id, in: bundle)
+            XCTAssertTrue(taskCtds.allSatisfy { $0.state == .verified })
+        }
+    }
+
+    // MARK: 4. Index mode
+
+    func testIndexModeHashesOnlyNoFilesWritten() async throws {
+        let sourceParent = try makeTempDir()
+        let layout = try FixtureCard.make(in: sourceParent)
+
+        let bundle = try makeBundle()
+        let engine = CopyEngine(bundle: bundle)
+
+        let jobId = try await engine.createJob(
+            source: layout.rootURL,
+            destinations: [],
+            label: "Index only",
+            targetFolderId: LibraryBundle.rootFolderID,
+            mode: .index
+        )
+
+        try await engine.start(jobId: jobId)
+
+        guard let finishedJob = try job(jobId, in: bundle) else {
+            return XCTFail("job vanished")
+        }
+        XCTAssertEqual(finishedJob.state, .completed)
+        XCTAssertEqual(try destinations(for: jobId, in: bundle).count, 0)
+
+        let allTasks = try tasks(for: jobId, in: bundle)
+        XCTAssertEqual(allTasks.count, layout.mediaRelativePaths.count)
+        XCTAssertTrue(allTasks.allSatisfy { $0.state == .done })
+        XCTAssertTrue(allTasks.allSatisfy { $0.sourceXXH64 != nil })
+
+        guard let assetId = finishedJob.assetId else { return XCTFail("job has no asset") }
+        let fileRows = try files(assetId: assetId, in: bundle)
+        XCTAssertEqual(fileRows.count, layout.mediaRelativePaths.count)
+        XCTAssertTrue(fileRows.allSatisfy { $0.xxh64 != nil }, "file.xxh64 must be populated in index mode")
+
+        // No fileInstance rows anywhere for this asset — index mode writes nothing.
+        for file in fileRows {
+            XCTAssertTrue(try fileInstances(fileId: file.id, in: bundle).isEmpty)
+        }
+
+        // The source tree itself must be untouched — no stray .copying files.
+        XCTAssertTrue(findCopyingFiles(under: layout.rootURL).isEmpty)
+    }
+}

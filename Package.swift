@@ -16,7 +16,7 @@ let package = Package(
         .executableTarget(name: "Offload",
                 dependencies: ["LibraryKit", "CopyEngineKit", "ThumbnailKit"]),
         .testTarget(name: "LibraryKitTests", dependencies: ["LibraryKit"]),
-        .testTarget(name: "CopyEngineKitTests", dependencies: ["CopyEngineKit"]),
+        .testTarget(name: "CopyEngineKitTests", dependencies: ["CopyEngineKit", "LibraryKit"]),
         .testTarget(name: "ThumbnailKitTests", dependencies: ["ThumbnailKit"]),
     ],
     swiftLanguageModes: [.v5]   // keep Sendable strictness as warnings, not errors — do not fight Swift 6 strict concurrency in v1
