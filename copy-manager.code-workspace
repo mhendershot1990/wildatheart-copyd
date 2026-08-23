@@ -4,5 +4,29 @@
 			"path": "."
 		}
 	],
-	"settings": {}
+	"settings": {},
+	"launch": {
+		"configurations": [
+			{
+				"type": "swift",
+				"request": "launch",
+				"args": [],
+				"cwd": "${workspaceFolder:copy-manager}",
+				"name": "Debug Offload (copy-manager)",
+				"target": "Offload",
+				"configuration": "debug",
+				"preLaunchTask": "swift: Build Debug Offload (copy-manager)"
+			},
+			{
+				"type": "swift",
+				"request": "launch",
+				"args": [],
+				"cwd": "${workspaceFolder:copy-manager}",
+				"name": "Release Offload (copy-manager)",
+				"target": "Offload",
+				"configuration": "release",
+				"preLaunchTask": "swift: Build Release Offload (copy-manager)"
+			}
+		]
+	}
 }
