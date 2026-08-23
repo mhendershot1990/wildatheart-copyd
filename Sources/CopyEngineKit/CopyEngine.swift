@@ -524,6 +524,71 @@ public actor CopyEngine {
             }
             try job.update(db)
         }
+
+        // ASC-MHL manifest writing happens strictly after the job row above is
+        // already committed as `.completed` — the copy itself is the source of
+        // truth; the manifest is best-effort metadata layered on top. Re-fetching
+        // here (rather than branching on `stopTarget`/`failedCount` directly) keeps
+        // this in sync with whatever `runJob` actually wrote, including the
+        // `.offload`-only restriction.
+        let finishedJob = try? await dbPool.read { db in try CopyJobRecord.fetchOne(db, key: jobId) }
+        if let finishedJob, finishedJob.state == .completed, finishedJob.mode == .offload {
+            await Self.writeMHLManifests(jobId: jobId, doneTasks: doneTasks, destinations: destinations, dbPool: dbPool)
+        }
+    }
+
+    // MARK: - ASC-MHL manifest writing
+
+    /// Best-effort ASC-MHL generation manifest write, once per destination root, for
+    /// a job that just landed on `.completed` in offload mode. A write failure at a
+    /// given root must not flip the job back out of `.completed` (the copy already
+    /// succeeded and was verified) — instead it's appended to `errorSummary` as a
+    /// note. Simplest choice for M5: a plain string append rather than a structured
+    /// per-root error list, since `errorSummary` is already a free-text column.
+    private static func writeMHLManifests(
+        jobId: String,
+        doneTasks: [CopyTaskRecord],
+        destinations: [CopyDestinationRecord],
+        dbPool: DatabasePool
+    ) async {
+        guard !destinations.isEmpty else { return }
+
+        let now = Date()
+        let creatorInfo = MHLCreatorInfo(
+            toolName: AppInfo.appName,
+            toolVersion: MHLWriter.toolVersion,
+            hostname: ProcessInfo.processInfo.hostName,
+            creationDate: now
+        )
+        // Simplest choice for M5: `hashDate` is the manifest-write time for every
+        // entry, since `CopyTaskRecord` doesn't carry its own per-task hash
+        // timestamp (only `FileRecord.hashedAt` does, and tasks/files are a
+        // many-to-... actually one-to-one here, but re-fetching each file just for
+        // this timestamp isn't worth it for a metadata-only manifest).
+        let entries = doneTasks.map { task in
+            MHLEntry(relativePath: task.relativePath, sizeBytes: task.sizeBytes, xxh64: task.sourceXXH64 ?? "", hashDate: now)
+        }
+
+        var failureNotes: [String] = []
+        for destination in destinations {
+            do {
+                _ = try MHLWriter.writeGeneration(
+                    destinationRoot: URL(fileURLWithPath: destination.rootPath),
+                    entries: entries,
+                    creatorInfo: creatorInfo
+                )
+            } catch {
+                failureNotes.append("MHL write failed at \(destination.rootPath): \(error)")
+            }
+        }
+
+        guard !failureNotes.isEmpty else { return }
+        let note = "completed; " + failureNotes.joined(separator: "; ")
+        try? await dbPool.write { db in
+            guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else { return }
+            job.errorSummary = note
+            try job.update(db)
+        }
     }
 
     // MARK: - Per-task orchestration (runs off the actor, concurrently)
