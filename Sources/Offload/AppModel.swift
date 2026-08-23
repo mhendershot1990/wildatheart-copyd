@@ -1,0 +1,208 @@
+import AppKit
+import Foundation
+import LibraryKit
+import Observation
+
+/// The app's single "which tab" switch. Content changes below the top pane;
+/// the top pane itself never changes.
+enum AppTab: String, CaseIterable, Identifiable {
+    case library = "Project Library"
+    case transfer = "Transfer View"
+
+    var id: String { rawValue }
+}
+
+/// Wraps an error for presentation as a SwiftUI alert. Needs an `id` so it
+/// can drive `.alert(item:)`-style presentation via a computed `Bool` binding.
+struct PresentableError: Identifiable {
+    let id = UUID()
+    let message: String
+}
+
+/// Top-level app state: the open library (if any), recent libraries,
+/// which tab is showing, and the current tree/file selection.
+///
+/// Chosen as `@Observable` (not `ObservableObject`) since it's the simpler,
+/// newer option and the rest of the UI already leans on the Observation
+/// framework for live query results.
+@MainActor
+@Observable
+final class AppModel {
+    // MARK: Library
+
+    private(set) var bundle: LibraryBundle?
+    private(set) var queries: LibraryQueries?
+
+    var libraryName: String { bundle?.name ?? "No Library" }
+
+    // MARK: Recents
+
+    private(set) var recentLibraries: [String] = []
+
+    // MARK: Navigation / selection
+
+    var selectedTab: AppTab = .library
+    var selectedFolderId: String?
+    var selectedAssetId: String?
+
+    /// The file ids currently selected in the middle pane's List/Thumbnails
+    /// view. Driving the right-hand detail pane.
+    var selectedFileIds: Set<String> = []
+
+    /// The full records for `selectedFileIds`, kept in step by the middle
+    /// pane (which already has these rows loaded) so the right pane and any
+    /// mini-aggregate never need a second fetch just to re-derive them.
+    var selectedFileRecords: [FileRecord] = []
+
+    // MARK: Errors
+
+    var presentedError: PresentableError?
+
+    // MARK: Bookkeeping
+
+    private var didLaunch = false
+    private static let recentsKey = "recentLibraries"
+    private static let maxRecents = 10
+
+    init() {
+        recentLibraries = Self.loadRecents()
+    }
+
+    // MARK: Launch
+
+    /// Called once, on the root view's first appearance: reopen the most
+    /// recent library if it's still there, otherwise the welcome screen
+    /// (driven by `bundle == nil`) stays up.
+    func launchIfNeeded() {
+        guard !didLaunch else { return }
+        didLaunch = true
+        pruneDeadRecents()
+        if let mostRecent = recentLibraries.first {
+            open(path: mostRecent)
+        }
+    }
+
+    // MARK: Opening / creating / closing
+
+    func open(path: String) {
+        open(url: URL(fileURLWithPath: path))
+    }
+
+    func open(url: URL) {
+        do {
+            setBundle(try LibraryBundle.open(url: url))
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func create(url: URL) {
+        do {
+            setBundle(try LibraryBundle.create(at: url))
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func closeLibrary() {
+        bundle = nil
+        queries = nil
+        resetSelection()
+    }
+
+    private func setBundle(_ bundle: LibraryBundle) {
+        self.bundle = bundle
+        self.queries = LibraryQueries(dbPool: bundle.dbPool)
+        resetSelection()
+        addToRecents(bundle.bundleURL.path)
+    }
+
+    private func resetSelection() {
+        selectedFolderId = LibraryBundle.rootFolderID
+        selectedAssetId = nil
+        selectedFileIds = []
+        selectedFileRecords = []
+    }
+
+    // MARK: Errors
+
+    func presentError(_ error: Error) {
+        presentedError = PresentableError(message: Self.message(for: error))
+    }
+
+    private static func message(for error: Error) -> String {
+        if let libraryError = error as? LibraryError {
+            switch libraryError {
+            case let .bundleNotFound(url):
+                return "No library was found at \(url.path)."
+            case let .bundleAlreadyExists(url):
+                return "A library already exists at \(url.path)."
+            case let .notADirectory(url):
+                return "\(url.path) is not a library — it isn't a directory."
+            case .folderNotEmpty:
+                return "That folder still contains subfolders or assets. Remove them first."
+            case .cannotDeleteRoot:
+                return "The root folder can't be deleted."
+            case .notFound:
+                return "That item no longer exists — it may have been deleted elsewhere."
+            }
+        }
+        return error.localizedDescription
+    }
+
+    // MARK: Recents
+
+    private func addToRecents(_ path: String) {
+        recentLibraries.removeAll { $0 == path }
+        recentLibraries.insert(path, at: 0)
+        if recentLibraries.count > Self.maxRecents {
+            recentLibraries.removeLast(recentLibraries.count - Self.maxRecents)
+        }
+        saveRecents()
+    }
+
+    private func pruneDeadRecents() {
+        recentLibraries = recentLibraries.filter { FileManager.default.fileExists(atPath: $0) }
+        saveRecents()
+    }
+
+    private func saveRecents() {
+        UserDefaults.standard.set(recentLibraries, forKey: Self.recentsKey)
+    }
+
+    private static func loadRecents() -> [String] {
+        UserDefaults.standard.stringArray(forKey: recentsKey) ?? []
+    }
+
+    // MARK: NSPanel-driven actions (File menu + welcome screen)
+
+    /// Simplification: rather than registering a custom `UTType` for
+    /// `.offloadlib` (which would need an `Info.plist` entry SPM's plain
+    /// executable target doesn't have), we just force the extension onto
+    /// whatever path the save panel returns.
+    func presentCreatePanel() {
+        let panel = NSSavePanel()
+        panel.title = "Create Library"
+        panel.nameFieldStringValue = "Untitled.offloadlib"
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        guard panel.runModal() == .OK, var url = panel.url else { return }
+        if url.pathExtension.lowercased() != "offloadlib" {
+            url = url.deletingPathExtension().appendingPathExtension("offloadlib")
+        }
+        create(url: url)
+    }
+
+    /// Simplification: since `.offloadlib` isn't a registered document type,
+    /// `NSOpenPanel` shows it as a plain folder. Choosing directories (without
+    /// requiring the user to descend into them) is sufficient to pick one.
+    func presentOpenPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Open Library"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        open(url: url)
+    }
+}

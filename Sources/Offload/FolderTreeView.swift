@@ -1,0 +1,262 @@
+import LibraryKit
+import SwiftUI
+
+/// A single node in the outline: either a folder (with children) or an
+/// asset (always a leaf). `OutlineGroup` needs one homogeneous recursive
+/// type, hence this small wrapper enum over `FolderNode`'s two child kinds.
+private enum TreeItem: Identifiable {
+    case folder(FolderNode)
+    case asset(AssetRecord)
+
+    var id: String {
+        switch self {
+        case let .folder(node): return "folder:\(node.folder.id)"
+        case let .asset(asset): return "asset:\(asset.id)"
+        }
+    }
+
+    var children: [TreeItem]? {
+        switch self {
+        case let .folder(node):
+            let items = node.subfolders.map(TreeItem.folder) + node.assets.map(TreeItem.asset)
+            return items.isEmpty ? nil : items
+        case .asset:
+            return nil
+        }
+    }
+}
+
+private struct FolderEntry: Identifiable {
+    let id: String
+    let displayName: String
+}
+
+/// Left pane: an outline of `folderTree()`, kept live via
+/// `observeFolderTree()`. Selecting a row updates `AppModel`'s
+/// folder/asset selection, which the middle pane reacts to.
+///
+/// Drag-and-drop deviation: uses `.draggable`/`.dropDestination` with the
+/// asset's id as a plain `String` (already `Transferable`) — the simplest
+/// option that works, no custom `Transferable` type needed.
+struct FolderTreeView: View {
+    @Environment(AppModel.self) private var model
+    @State private var tree = LiveQuery<FolderNode>()
+
+    @State private var showNewFolder = false
+    @State private var newFolderName = ""
+    @State private var newFolderParentId = LibraryBundle.rootFolderID
+
+    @State private var showRenameFolder = false
+    @State private var renameFolderId = ""
+    @State private var renameFolderText = ""
+
+    @State private var showRenameAsset = false
+    @State private var renameAssetId = ""
+    @State private var renameAssetText = ""
+
+    @State private var showDeleteAssetConfirm = false
+    @State private var deleteAssetId = ""
+    @State private var deleteAssetFileCount = 0
+
+    var body: some View {
+        Group {
+            if let root = tree.value {
+                List {
+                    OutlineGroup([TreeItem.folder(root)], children: \.children) { item in
+                        row(for: item)
+                    }
+                }
+                .listStyle(.sidebar)
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .onAppear(perform: startObserving)
+        .onDisappear { tree.stop() }
+        .alert("New Folder", isPresented: $showNewFolder) {
+            TextField("Name", text: $newFolderName)
+            Button("Create", action: createFolder)
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Rename Folder", isPresented: $showRenameFolder) {
+            TextField("Name", text: $renameFolderText)
+            Button("Rename", action: renameFolder)
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Rename Asset", isPresented: $showRenameAsset) {
+            TextField("Name", text: $renameAssetText)
+            Button("Rename", action: renameAsset)
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Delete Asset?", isPresented: $showDeleteAssetConfirm) {
+            Button("Delete", role: .destructive, action: confirmDeleteAsset)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "Deletes \(deleteAssetFileCount) file\(deleteAssetFileCount == 1 ? "" : "s") " +
+                "from the library index — copied media on disk is not touched."
+            )
+        }
+    }
+
+    private func startObserving() {
+        guard let bundle = model.bundle, let queries = model.queries else { return }
+        tree.start(queries.observeFolderTree(), in: bundle.dbPool) { error in
+            model.presentError(error)
+        }
+    }
+
+    @ViewBuilder
+    private func row(for item: TreeItem) -> some View {
+        switch item {
+        case let .folder(node):
+            let isSelected = model.selectedFolderId == node.folder.id && model.selectedAssetId == nil
+            Label(node.folder.name, systemImage: "folder")
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+                .listRowBackground(isSelected ? Color.accentColor.opacity(0.15) : Color.clear)
+                .onTapGesture { select(folderId: node.folder.id) }
+                .dropDestination(for: String.self) { items, _ in
+                    guard let draggedAssetId = items.first else { return false }
+                    moveAsset(draggedAssetId, toFolder: node.folder.id)
+                    return true
+                }
+                .contextMenu {
+                    Button("New Folder") { beginNewFolder(parentId: node.folder.id) }
+                    if node.folder.id != LibraryBundle.rootFolderID {
+                        Button("Rename") { beginRenameFolder(node.folder) }
+                        Button("Delete") { deleteFolder(node.folder.id) }
+                    }
+                }
+
+        case let .asset(asset):
+            let isSelected = model.selectedAssetId == asset.id
+            Label(asset.name, systemImage: "sdcard")
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+                .listRowBackground(isSelected ? Color.accentColor.opacity(0.15) : Color.clear)
+                .onTapGesture { select(assetId: asset.id) }
+                .draggable(asset.id)
+                .contextMenu {
+                    Button("Rename") { beginRenameAsset(asset) }
+                    Button("Delete") { beginDeleteAsset(asset.id) }
+                    Menu("Move To") {
+                        ForEach(flattenedFolders()) { entry in
+                            Button(entry.displayName) { moveAsset(asset.id, toFolder: entry.id) }
+                        }
+                    }
+                }
+        }
+    }
+
+    // MARK: Selection
+
+    private func select(folderId: String) {
+        model.selectedFolderId = folderId
+        model.selectedAssetId = nil
+    }
+
+    private func select(assetId: String) {
+        model.selectedAssetId = assetId
+        model.selectedFolderId = nil
+    }
+
+    // MARK: Folder list for "Move To"
+
+    private func flattenedFolders() -> [FolderEntry] {
+        guard let root = tree.value else { return [] }
+        return flatten(root, depth: 0)
+    }
+
+    private func flatten(_ node: FolderNode, depth: Int) -> [FolderEntry] {
+        var result = [FolderEntry(id: node.folder.id, displayName: String(repeating: "  ", count: depth) + node.folder.name)]
+        for sub in node.subfolders {
+            result.append(contentsOf: flatten(sub, depth: depth + 1))
+        }
+        return result
+    }
+
+    // MARK: Actions
+
+    private func moveAsset(_ assetId: String, toFolder folderId: String) {
+        do {
+            try model.queries?.moveAsset(id: assetId, toFolder: folderId)
+        } catch {
+            model.presentError(error)
+        }
+    }
+
+    private func beginNewFolder(parentId: String) {
+        newFolderParentId = parentId
+        newFolderName = ""
+        showNewFolder = true
+    }
+
+    private func createFolder() {
+        guard !newFolderName.isEmpty else { return }
+        do {
+            _ = try model.queries?.createFolder(name: newFolderName, parentId: newFolderParentId)
+        } catch {
+            model.presentError(error)
+        }
+    }
+
+    private func beginRenameFolder(_ folder: FolderRecord) {
+        renameFolderId = folder.id
+        renameFolderText = folder.name
+        showRenameFolder = true
+    }
+
+    private func renameFolder() {
+        guard !renameFolderText.isEmpty else { return }
+        do {
+            try model.queries?.renameFolder(id: renameFolderId, to: renameFolderText)
+        } catch {
+            model.presentError(error)
+        }
+    }
+
+    private func deleteFolder(_ id: String) {
+        do {
+            try model.queries?.deleteFolder(id: id)
+            if model.selectedFolderId == id {
+                model.selectedFolderId = LibraryBundle.rootFolderID
+            }
+        } catch {
+            model.presentError(error)
+        }
+    }
+
+    private func beginRenameAsset(_ asset: AssetRecord) {
+        renameAssetId = asset.id
+        renameAssetText = asset.name
+        showRenameAsset = true
+    }
+
+    private func renameAsset() {
+        guard !renameAssetText.isEmpty else { return }
+        do {
+            try model.queries?.renameAsset(id: renameAssetId, to: renameAssetText)
+        } catch {
+            model.presentError(error)
+        }
+    }
+
+    private func beginDeleteAsset(_ id: String) {
+        deleteAssetId = id
+        deleteAssetFileCount = (try? model.queries?.fileCountAndBytes(assetIds: [id]).count) ?? 0
+        showDeleteAssetConfirm = true
+    }
+
+    private func confirmDeleteAsset() {
+        do {
+            try model.queries?.deleteAsset(id: deleteAssetId)
+            if model.selectedAssetId == deleteAssetId {
+                model.selectedAssetId = nil
+                model.selectedFolderId = LibraryBundle.rootFolderID
+            }
+        } catch {
+            model.presentError(error)
+        }
+    }
+}

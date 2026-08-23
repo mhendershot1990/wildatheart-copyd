@@ -342,6 +342,31 @@ public struct LibraryQueries: Sendable {
         )
     }
 
+    /// Verified-instance counts for a batch of files, keyed by file id. Files
+    /// with zero verified instances are simply absent from the result (treat
+    /// a missing key as 0).
+    public func verifiedInstanceCounts(fileIds: [String]) throws -> [String: Int] {
+        if fileIds.isEmpty { return [:] }
+        return try dbPool.read { db in
+            let placeholders = fileIds.map { _ in "?" }.joined(separator: ",")
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT fileId, COUNT(*) AS n FROM fileInstance
+                WHERE fileId IN (\(placeholders)) AND status = ?
+                GROUP BY fileId
+                """,
+                arguments: StatementArguments(fileIds + [FileInstanceStatus.verified.rawValue])
+            )
+            var result: [String: Int] = [:]
+            for row in rows {
+                let fileId: String = row["fileId"]
+                result[fileId] = row["n"]
+            }
+            return result
+        }
+    }
+
     public func fileDetail(id: String) throws -> (file: FileRecord, instances: [FileInstanceRecord])? {
         try dbPool.read { db in
             guard let file = try FileRecord.fetchOne(db, key: id) else { return nil }

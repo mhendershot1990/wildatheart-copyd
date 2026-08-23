@@ -429,4 +429,43 @@ final class LibraryKitTests: XCTestCase {
         XCTAssertEqual(pendingOnly.count, tasks.filter { $0.state == .pending }.count)
         XCTAssertTrue(pendingOnly.allSatisfy { $0.state == .pending })
     }
+
+    // MARK: 9. verifiedInstanceCounts
+
+    func testVerifiedInstanceCounts() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let asset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Mixed")
+        try insert(asset, in: bundle.dbPool)
+
+        // fileA: 2 verified instances. fileB: 1 verified + 1 failed (failed must not count).
+        // fileC: 1 failed only (0 verified). fileD: no instances at all.
+        let fileA = makeFile(assetId: asset.id, relativePath: "a.mov", fileName: "a.mov", sizeBytes: 1000)
+        let fileB = makeFile(assetId: asset.id, relativePath: "b.mov", fileName: "b.mov", sizeBytes: 1000)
+        let fileC = makeFile(assetId: asset.id, relativePath: "c.mov", fileName: "c.mov", sizeBytes: 1000)
+        let fileD = makeFile(assetId: asset.id, relativePath: "d.mov", fileName: "d.mov", sizeBytes: 1000)
+        for file in [fileA, fileB, fileC, fileD] { try insert(file, in: bundle.dbPool) }
+
+        func makeInstance(fileId: String, status: FileInstanceStatus) -> FileInstanceRecord {
+            FileInstanceRecord(
+                id: UUID().uuidString, fileId: fileId, rootPath: "/Volumes/Dest",
+                absolutePath: "/Volumes/Dest/\(fileId)", xxh64: "abcd",
+                verifiedAt: status == .verified ? Date() : nil, status: status
+            )
+        }
+        try insert(makeInstance(fileId: fileA.id, status: .verified), in: bundle.dbPool)
+        try insert(makeInstance(fileId: fileA.id, status: .verified), in: bundle.dbPool)
+        try insert(makeInstance(fileId: fileB.id, status: .verified), in: bundle.dbPool)
+        try insert(makeInstance(fileId: fileB.id, status: .failed), in: bundle.dbPool)
+        try insert(makeInstance(fileId: fileC.id, status: .failed), in: bundle.dbPool)
+
+        let counts = try queries.verifiedInstanceCounts(fileIds: [fileA.id, fileB.id, fileC.id, fileD.id])
+        XCTAssertEqual(counts[fileA.id], 2)
+        XCTAssertEqual(counts[fileB.id], 1)
+        XCTAssertNil(counts[fileC.id]) // 0 verified -> absent
+        XCTAssertNil(counts[fileD.id]) // no instances -> absent
+
+        XCTAssertEqual(try queries.verifiedInstanceCounts(fileIds: []), [:])
+    }
 }
