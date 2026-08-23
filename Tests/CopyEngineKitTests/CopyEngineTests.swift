@@ -88,6 +88,7 @@ final class CopyEngineTests: XCTestCase {
         )
 
         try await engine.start(jobId: jobId)
+        _ = try await engine.awaitJob(jobId: jobId)
 
         guard let finishedJob = try job(jobId, in: bundle) else {
             return XCTFail("job vanished")
@@ -176,6 +177,7 @@ final class CopyEngineTests: XCTestCase {
         )
 
         try await engine.start(jobId: jobId)
+        _ = try await engine.awaitJob(jobId: jobId)
 
         guard let finishedJob = try job(jobId, in: bundle) else {
             return XCTFail("job vanished")
@@ -234,6 +236,7 @@ final class CopyEngineTests: XCTestCase {
         )
 
         try await engine.start(jobId: jobId)
+        _ = try await engine.awaitJob(jobId: jobId)
 
         guard let finishedJob = try job(jobId, in: bundle) else {
             return XCTFail("job vanished")

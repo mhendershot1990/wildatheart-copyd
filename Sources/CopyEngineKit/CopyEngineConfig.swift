@@ -14,21 +14,31 @@ public struct CopyEngineConfig: Sendable {
     /// to corrupt a destination file and exercise the verify-failure path.
     public var preVerifyHook: (@Sendable (URL) -> Void)?
 
-    /// M4 hook: consulted between chunks so a future pause/cancel can interrupt an
-    /// in-progress copy cooperatively. Always returns `false` ("keep going") in M3 —
-    /// pause/resume/cancel is out of scope for this milestone.
+    /// Consulted between chunks (in both the copy loop and the verify loop) so
+    /// `CopyEngine.pause`/`cancel` can interrupt an in-progress file cooperatively.
+    /// `CopyEngine` overwrites this per job with a closure that checks that job's own
+    /// stop flag before running it — any value set here directly is only meaningful
+    /// if `CopyPipeline` is driven outside `CopyEngine` (e.g. in a unit test).
     public var shouldStop: @Sendable () -> Bool
+
+    /// Test hook: called once after every chunk is read/written during the copy loop
+    /// and once after every chunk read during each destination's verify loop. Lets
+    /// tests coordinate deterministically with an in-progress copy (e.g. block a
+    /// specific chunk to force a pause/cancel to land while a file is in flight).
+    public var onChunk: (@Sendable () -> Void)?
 
     public init(
         chunkSize: Int = 8 * 1024 * 1024,
         maxConcurrentFiles: Int = 2,
         preVerifyHook: (@Sendable (URL) -> Void)? = nil,
-        shouldStop: @escaping @Sendable () -> Bool = { false }
+        shouldStop: @escaping @Sendable () -> Bool = { false },
+        onChunk: (@Sendable () -> Void)? = nil
     ) {
         self.chunkSize = chunkSize
         self.maxConcurrentFiles = maxConcurrentFiles
         self.preVerifyHook = preVerifyHook
         self.shouldStop = shouldStop
+        self.onChunk = onChunk
     }
 }
 
@@ -36,4 +46,7 @@ public struct CopyEngineConfig: Sendable {
 /// which are recorded in the database rather than thrown).
 public enum CopyEngineError: Error, Sendable, Equatable {
     case jobNotFound(String)
+
+    /// `resume(jobId:)` was called on a job that isn't currently `.paused`.
+    case jobNotPaused(String)
 }

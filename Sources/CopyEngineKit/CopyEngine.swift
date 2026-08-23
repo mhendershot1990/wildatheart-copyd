@@ -2,17 +2,60 @@ import Foundation
 import GRDB
 import LibraryKit
 
+/// A per-job cooperative stop flag. Set by `CopyEngine.pause`/`cancel`, read from
+/// `CopyPipeline` (via a job-specific `CopyEngineConfig.shouldStop` closure) on
+/// whichever background thread is running that job's in-flight file copies —
+/// hence the lock rather than plain actor isolation.
+private final class StopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+
+    func set() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    func isSet() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+}
+
 /// Runs offload/index jobs: scans a source into a `LibraryBundle`'s database, then
 /// copies (or, in `.index` mode, just hashes) every file, verifying every destination
 /// byte-for-byte.
 ///
-/// Actor-based and fully in-process for v1. Pause/resume/cancel and the serial
-/// multi-job queue are out of scope for this milestone (M4); the per-file pipeline
-/// (`CopyPipeline.copyAndVerify`) is written as a pure function of paths+config so it
-/// can move out-of-process later without changing the state machine here.
+/// Actor-based and fully in-process for v1. `start` enqueues a job onto a serial,
+/// in-creation-order queue driven by a detached `Task` the actor owns; only one job
+/// runs at a time. `pause`/`cancel` are cooperative — they flip a per-job stop flag
+/// that in-flight file tasks (running off-actor, per `CopyPipeline`) notice between
+/// chunks and between files — and `recoverInterruptedJobs` cleans up after an
+/// unclean process exit. Every transition here is written to the database before
+/// the corresponding action completes (see each method's doc for the exact order).
 public actor CopyEngine {
     private let bundle: LibraryBundle
     private let config: CopyEngineConfig
+
+    /// Ids of jobs waiting for their turn on the serial queue, in the order `start`
+    /// (or `resume`) was called.
+    private var queue: [String] = []
+
+    /// The job id currently being driven through `runJob`, if any.
+    private var runningJobId: String?
+
+    /// `true` while a driver `Task` is actively draining `queue`. Guards against
+    /// starting a second driver when `start` is called while one is already running.
+    private var isDriving = false
+
+    /// Per-job stop flags, present only while that job is actually running.
+    private var stopFlags: [String: StopFlag] = [:]
+
+    /// Set by `pause`/`cancel` for a currently-running job, before the stop flag is
+    /// set. `runJob`'s tail reads this once its task group drains to decide whether
+    /// to land on `.paused`/`.cancelled` instead of `.completed`/`.failed`.
+    private var pendingStopTarget: [String: JobState] = [:]
 
     public init(bundle: LibraryBundle, config: CopyEngineConfig = CopyEngineConfig()) {
         self.bundle = bundle
@@ -124,52 +167,325 @@ public actor CopyEngine {
         return jobId
     }
 
-    // MARK: - Running a job
+    // MARK: - Serial queue
 
-    /// Runs a job to completion: marks it `running`, processes every pending task
-    /// (bounded to `config.maxConcurrentFiles` concurrent files), then marks it
-    /// `completed` if every task ended `done`, or `failed` with an `errorSummary`
-    /// otherwise. Returns once the whole job has finished (or failed) — M4 will move
-    /// this to a detachable/resumable queue.
+    /// Enqueues `jobId` to run and returns immediately — it does not wait for the
+    /// job to reach any particular state. Jobs run strictly one at a time, in the
+    /// order `start`/`resume` was called for them: this one runs as soon as it's
+    /// next in line, or immediately if the queue is empty. Throws `.jobNotFound` if
+    /// no such job exists; otherwise never waits on the job itself, only on the
+    /// (fast) existence check.
     public func start(jobId: String) async throws {
-        let dbPool = bundle.dbPool
+        let exists = try await bundle.dbPool.read { db in
+            try CopyJobRecord.filter(Column("id") == jobId).fetchCount(db) > 0
+        }
+        guard exists else { throw CopyEngineError.jobNotFound(jobId) }
+        queue.append(jobId)
+        kickDriver()
+    }
 
-        try await dbPool.write { db in
+    /// Starts the background driver `Task` if one isn't already draining the queue.
+    private func kickDriver() {
+        guard !isDriving else { return }
+        isDriving = true
+        Task { await self.driveQueue() }
+    }
+
+    /// Runs every queued job to completion (or pause/cancel), one at a time, in FIFO
+    /// order, until the queue is empty.
+    private func driveQueue() async {
+        while !queue.isEmpty {
+            let jobId = queue.removeFirst()
+            runningJobId = jobId
+            await runJob(jobId: jobId)
+            runningJobId = nil
+        }
+        isDriving = false
+    }
+
+    // MARK: - Pause / resume / cancel
+
+    /// Cooperative pause: sets the job's stop flag so its in-flight file task(s) stop
+    /// between chunks, delete their partial output, and reset to `pending` (their
+    /// `copyTaskDestination` rows go back to `pending` too); already-`done` tasks are
+    /// untouched. Waits for that cleanup to finish before returning. A merely
+    /// `.scheduled` job (never started) is paused immediately with nothing to wait
+    /// for. No-op if the job doesn't exist or is already in a terminal state.
+    public func pause(jobId: String) async {
+        await requestStop(jobId: jobId, target: .paused)
+    }
+
+    /// Same cooperative stop + partial-output cleanup as `pause`, landing on the
+    /// terminal `.cancelled` state instead (history is kept; the job never runs
+    /// again). A `.scheduled` job can be cancelled before it ever runs.
+    public func cancel(jobId: String) async {
+        await requestStop(jobId: jobId, target: .cancelled)
+    }
+
+    /// Shared pause/cancel implementation.
+    ///
+    /// DB-first ordering: this first writes the *intent* — `.paused`/`.cancelled`
+    /// directly if the job was merely `.scheduled` (nothing in flight to wait for),
+    /// or the transitional `.suspended` state if it was `.running` (recording "a stop
+    /// is in progress" before the flag that causes it is even set) — then sets the
+    /// stop flag and waits. The *final* `.paused`/`.cancelled` row is written by
+    /// `runJob`'s tail only once every in-flight task has actually stopped and reset
+    /// itself, per the milestone's "final row write happens after cleanup" rule.
+    private func requestStop(jobId: String, target: JobState) async {
+        let dbPool = bundle.dbPool
+        enum Branch { case wasScheduled, wasRunning, alreadyStopping, terminal, missing }
+
+        let branch: Branch = (try? await dbPool.write { db -> Branch in
+            guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else { return .missing }
+            switch job.state {
+            case .scheduled:
+                job.state = target
+                try job.update(db)
+                return .wasScheduled
+            case .running:
+                job.state = .suspended
+                try job.update(db)
+                return .wasRunning
+            case .suspended:
+                return .alreadyStopping
+            case .paused, .cancelled, .failed, .completed:
+                return .terminal
+            }
+        }) ?? .missing
+
+        switch branch {
+        case .wasScheduled:
+            queue.removeAll { $0 == jobId }
+
+        case .wasRunning, .alreadyStopping:
+            // Last-writer-wins if pause and cancel race: whichever call observes
+            // `.running`/`.suspended` last decides the eventual terminal state.
+            pendingStopTarget[jobId] = target
+            let flag = stopFlags[jobId] ?? StopFlag()
+            stopFlags[jobId] = flag
+            flag.set()
+            await waitUntilNoLongerActive(jobId: jobId)
+
+        case .terminal, .missing:
+            break
+        }
+    }
+
+    /// Polls until `jobId` leaves the `.running`/`.suspended` window. Simplest-correct
+    /// choice for M4: a short sleep loop, rather than a continuation registry that
+    /// would need to cover every exit path (`paused`/`cancelled`/`completed`/`failed`).
+    private func waitUntilNoLongerActive(jobId: String) async {
+        while true {
+            let state = try? await bundle.dbPool.read { db in
+                try CopyJobRecord.fetchOne(db, key: jobId)?.state
+            }
+            guard let state, state == .running || state == .suspended else { return }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    /// Re-enqueues a `.paused` job: `pending` tasks are re-run as-is; `failed` tasks
+    /// are reset to `pending` with `attempt` incremented and `errorMessage` cleared
+    /// (and their `copyTaskDestination` rows reset to `pending`); `done` tasks are
+    /// skipped. Writes the job to `.scheduled` and hands it to the same serial queue
+    /// `start` uses — `runJob` itself flips it to `.running` once it's actually next.
+    /// Throws `.jobNotFound` / `.jobNotPaused` without changing anything if the job
+    /// doesn't exist or isn't currently paused.
+    public func resume(jobId: String) async throws {
+        try await bundle.dbPool.write { db in
             guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else {
                 throw CopyEngineError.jobNotFound(jobId)
             }
-            job.state = .running
-            job.startedAt = Date()
+            guard job.state == .paused else {
+                throw CopyEngineError.jobNotPaused(jobId)
+            }
+
+            let failedTasks = try CopyTaskRecord
+                .filter(Column("jobId") == jobId)
+                .filter(Column("state") == TaskState.failed.rawValue)
+                .fetchAll(db)
+            for var task in failedTasks {
+                task.state = .pending
+                task.attempt += 1
+                task.errorMessage = nil
+                try task.update(db)
+                let ctds = try CopyTaskDestinationRecord.filter(Column("taskId") == task.id).fetchAll(db)
+                for var ctd in ctds {
+                    ctd.state = .pending
+                    ctd.destXXH64 = nil
+                    try ctd.update(db)
+                }
+            }
+
+            job.state = .scheduled
+            job.finishedAt = nil
             try job.update(db)
         }
 
-        let tasks = try await dbPool.read { db in
+        queue.append(jobId)
+        kickDriver()
+    }
+
+    // MARK: - Crash recovery
+
+    /// Finds jobs left in `.running` OR `.suspended` by an unclean shutdown — either
+    /// a job the process was actively driving, or one whose `pause`/`cancel` was
+    /// still mid-flight (the transitional state written before the stop flag, per
+    /// `requestStop`) when the process exited, so it never reached its final
+    /// `.paused`/`.cancelled` row. `.suspended` also covers a future auto-suspend
+    /// (e.g. Milestone 8's volume-unmount handling) left mid-flight across app
+    /// restarts, for the same reason. Resets their `copying`/`verifying` tasks — and
+    /// those tasks' `copyTaskDestination` rows — to `pending`, deletes every stray
+    /// `*.copying` file under each of the job's destination roots, and sets each job
+    /// to `.paused`. Returns the affected job ids so the UI can offer to resume them.
+    ///
+    /// Deliberately synchronous (`throws`, not `async throws`) and not called
+    /// automatically: `CopyEngine.init` is non-throwing, so wiring this in there would
+    /// mean silently swallowing a failure to recover. Simplest choice for M4 is to
+    /// make this an explicit call the app makes right after opening a library / before
+    /// creating a `CopyEngine` for it — noted here since the milestone left the choice
+    /// open.
+    public func recoverInterruptedJobs() throws -> [String] {
+        let dbPool = bundle.dbPool
+        let stuckJobs = try dbPool.read { db in
+            try CopyJobRecord
+                .filter([JobState.running.rawValue, JobState.suspended.rawValue].contains(Column("state")))
+                .fetchAll(db)
+        }
+
+        var recoveredIds: [String] = []
+        for job in stuckJobs {
+            let destinations = try dbPool.read { db in
+                try CopyDestinationRecord.filter(Column("jobId") == job.id).fetchAll(db)
+            }
+
+            try dbPool.write { db in
+                let stuckTasks = try CopyTaskRecord
+                    .filter(Column("jobId") == job.id)
+                    .filter(
+                        [TaskState.copying.rawValue, TaskState.verifying.rawValue].contains(Column("state"))
+                    )
+                    .fetchAll(db)
+                for var task in stuckTasks {
+                    task.state = .pending
+                    try task.update(db)
+                    let ctds = try CopyTaskDestinationRecord.filter(Column("taskId") == task.id).fetchAll(db)
+                    for var ctd in ctds {
+                        ctd.state = .pending
+                        ctd.destXXH64 = nil
+                        try ctd.update(db)
+                    }
+                }
+
+                var updatedJob = job
+                updatedJob.state = .paused
+                try updatedJob.update(db)
+            }
+
+            for destination in destinations {
+                Self.deleteStrayCopyingFiles(under: URL(fileURLWithPath: destination.rootPath))
+            }
+
+            recoveredIds.append(job.id)
+        }
+
+        return recoveredIds
+    }
+
+    private static func deleteStrayCopyingFiles(under root: URL) {
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for case let url as URL in enumerator where url.pathExtension == "copying" {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    // MARK: - Test/UI helpers
+
+    /// Polls until `jobId` reaches a terminal or paused state (`completed`, `failed`,
+    /// `cancelled`, or `paused`), then returns it. Simplest-correct choice for M4,
+    /// matching `waitUntilNoLongerActive` — see that method's doc for why polling was
+    /// chosen over a continuation registry.
+    public func awaitJob(jobId: String) async throws -> JobState {
+        while true {
+            guard let state = try await bundle.dbPool.read({ db in
+                try CopyJobRecord.fetchOne(db, key: jobId)?.state
+            }) else {
+                throw CopyEngineError.jobNotFound(jobId)
+            }
+            switch state {
+            case .completed, .failed, .cancelled, .paused:
+                return state
+            case .scheduled, .running, .suspended:
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }
+    }
+
+    /// Waits until the engine's serial queue is empty and no job is running.
+    public func waitUntilIdle() async {
+        while isDriving || runningJobId != nil || !queue.isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    // MARK: - Running a job
+
+    /// Runs one job to completion/pause/cancellation: marks it `.running` (bailing
+    /// out immediately, as a no-op, if it isn't still `.scheduled` — e.g. it was
+    /// cancelled while merely queued), processes every `.pending` task (bounded to
+    /// `config.maxConcurrentFiles` concurrent files, stopping short of starting a new
+    /// one once a stop is requested), then writes the final state: `.paused`/
+    /// `.cancelled` if `pause`/`cancel` requested a stop, else `.completed` if every
+    /// task ended `.done`, else `.failed` with an `errorSummary`.
+    private func runJob(jobId: String) async {
+        let dbPool = bundle.dbPool
+
+        let shouldRun = (try? await dbPool.write { db -> Bool in
+            guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else { return false }
+            guard job.state == .scheduled else { return false }
+            job.state = .running
+            job.startedAt = job.startedAt ?? Date()
+            try job.update(db)
+            return true
+        }) ?? false
+        guard shouldRun else { return }
+
+        // Reuse an existing flag if `pause`/`cancel` already raced ahead of us and
+        // registered one (and possibly already set it) — never clobber that.
+        let flag = stopFlags[jobId] ?? StopFlag()
+        stopFlags[jobId] = flag
+
+        var jobConfig = self.config
+        jobConfig.shouldStop = { [flag] in flag.isSet() }
+
+        let tasks = (try? await dbPool.read { db in
             try CopyTaskRecord
                 .filter(Column("jobId") == jobId)
                 .filter(Column("state") == TaskState.pending.rawValue)
                 .order(Column("id"))
                 .fetchAll(db)
-        }
-        let destinations = try await dbPool.read { db in
+        }) ?? []
+        let destinations = (try? await dbPool.read { db in
             try CopyDestinationRecord.filter(Column("jobId") == jobId).fetchAll(db)
-        }
+        }) ?? []
 
         let tracker = ProgressTracker(dbPool: dbPool, jobId: jobId)
-        let config = self.config
 
         await withTaskGroup(of: Void.self) { group in
             var iterator = tasks.makeIterator()
             var inFlight = 0
 
             func startNext() {
-                guard let task = iterator.next() else { return }
+                guard !flag.isSet(), let task = iterator.next() else { return }
                 inFlight += 1
                 group.addTask {
-                    Self.runTask(task, destinations: destinations, dbPool: dbPool, config: config, tracker: tracker)
+                    Self.runTask(task, destinations: destinations, dbPool: dbPool, config: jobConfig, tracker: tracker)
                 }
             }
 
-            for _ in 0..<max(1, config.maxConcurrentFiles) {
+            for _ in 0..<max(1, jobConfig.maxConcurrentFiles) {
                 startNext()
             }
             while inFlight > 0 {
@@ -179,22 +495,32 @@ public actor CopyEngine {
             }
         }
 
-        let finalTasks = try await dbPool.read { db in
+        let stopTarget = pendingStopTarget[jobId]
+        pendingStopTarget[jobId] = nil
+        stopFlags[jobId] = nil
+
+        let finalTasks = (try? await dbPool.read { db in
             try CopyTaskRecord.filter(Column("jobId") == jobId).fetchAll(db)
-        }
+        }) ?? []
         let doneTasks = finalTasks.filter { $0.state == .done }
         let failedCount = finalTasks.filter { $0.state == .failed }.count
 
-        try await dbPool.write { db in
+        try? await dbPool.write { db in
             guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else { return }
-            job.finishedAt = Date()
             job.bytesDone = doneTasks.reduce(Int64(0)) { $0 + $1.sizeBytes }
             job.filesDone = doneTasks.count
-            if failedCount == 0 {
+            if let stopTarget {
+                job.state = stopTarget
+                if stopTarget == .cancelled {
+                    job.finishedAt = Date()
+                }
+            } else if failedCount == 0 {
                 job.state = .completed
+                job.finishedAt = Date()
             } else {
                 job.state = .failed
                 job.errorSummary = "\(failedCount) of \(finalTasks.count) files failed"
+                job.finishedAt = Date()
             }
             try job.update(db)
         }
@@ -204,7 +530,7 @@ public actor CopyEngine {
 
     /// Drives one task through copying/verifying and writes every resulting state
     /// transition to the database. Deliberately `nonisolated`-equivalent (a `static`
-    /// function that only closes over `Sendable` values) so `start`'s `TaskGroup` can
+    /// function that only closes over `Sendable` values) so `runJob`'s `TaskGroup` can
     /// run up to `maxConcurrentFiles` of these truly concurrently instead of being
     /// serialized onto the actor's executor.
     private static func runTask(
@@ -229,6 +555,29 @@ public actor CopyEngine {
             config: config,
             onProgress: { tracker.addBytes($0) }
         )
+
+        if outcome.stopped {
+            // Cooperative pause/cancel: the pipeline already deleted whatever partial
+            // output it had created. The task (and its destinations) go back to
+            // `pending` — not `failed` — for a from-scratch retry on resume. No
+            // `tracker.fileCompleted()`: the file did not complete.
+            try? dbPool.write { db in
+                guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+                t.state = .pending
+                try t.update(db)
+                for destination in destinations {
+                    if var ctd = try CopyTaskDestinationRecord.fetchOne(
+                        db,
+                        key: ["taskId": task.id, "destinationId": destination.id]
+                    ) {
+                        ctd.state = .pending
+                        ctd.destXXH64 = nil
+                        try ctd.update(db)
+                    }
+                }
+            }
+            return
+        }
 
         defer { tracker.fileCompleted() }
 

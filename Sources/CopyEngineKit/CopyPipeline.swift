@@ -26,6 +26,14 @@ struct FileCopyOutcome: Sendable {
     /// failed). When set, no destination was verified and no rename happened
     /// for any destination — `.copying` partials have already been cleaned up.
     let writeFailure: String?
+
+    /// `true` when `config.shouldStop()` fired (a cooperative pause/cancel) during
+    /// the copy or verify loop. When set, `writeFailure` is `nil`, `destinationResults`
+    /// is empty, and every file this call created — `.copying` temps, or already-
+    /// renamed final files if the stop landed during verify — has already been
+    /// deleted: the caller must treat the task as not-yet-started (reset to
+    /// `pending`), never as failed.
+    let stopped: Bool
 }
 
 enum CopyPipelineError: Error {
@@ -52,7 +60,12 @@ enum CopyPipeline {
         let chunkSize = config.chunkSize
 
         guard let sourceHandle = FileHandle(forReadingAtPath: sourcePath) else {
-            return FileCopyOutcome(sourceHash: "", destinationResults: [], writeFailure: "could not open source file at \(sourcePath)")
+            return FileCopyOutcome(
+                sourceHash: "",
+                destinationResults: [],
+                writeFailure: "could not open source file at \(sourcePath)",
+                stopped: false
+            )
         }
         defer { try? sourceHandle.close() }
 
@@ -90,17 +103,22 @@ enum CopyPipeline {
                 return FileCopyOutcome(
                     sourceHash: "",
                     destinationResults: [],
-                    writeFailure: "could not open destination \(target.rootPath): \(error)"
+                    writeFailure: "could not open destination \(target.rootPath): \(error)",
+                    stopped: false
                 )
             }
         }
 
         let hasher = StreamingXXH64()
+        var stoppedDuringCopy = false
         do {
             while true {
-                // M4 hook: pause/cancel would check config.shouldStop() here and break
-                // cooperatively. Always false in M3, so this never triggers.
-                if config.shouldStop() { break }
+                // Cooperative pause/cancel: `CopyEngine` sets this job's stop flag,
+                // and we notice here — between chunks — rather than mid-write.
+                if config.shouldStop() {
+                    stoppedDuringCopy = true
+                    break
+                }
 
                 guard let chunk = try sourceHandle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
                 hasher.update(chunk)
@@ -108,11 +126,25 @@ enum CopyPipeline {
                     try o.handle.write(contentsOf: chunk)
                 }
                 onProgress(Int64(chunk.count))
+                config.onChunk?()
             }
         } catch {
             for o in opened { try? o.handle.close() }
             cleanupTemps()
-            return FileCopyOutcome(sourceHash: "", destinationResults: [], writeFailure: "read/write error: \(error)")
+            return FileCopyOutcome(
+                sourceHash: "",
+                destinationResults: [],
+                writeFailure: "read/write error: \(error)",
+                stopped: false
+            )
+        }
+
+        if stoppedDuringCopy {
+            // Nothing has been renamed into place yet — closing the still-open temps
+            // and deleting them is the whole cleanup. The task goes back to `pending`.
+            for o in opened { try? o.handle.close() }
+            cleanupTemps()
+            return FileCopyOutcome(sourceHash: "", destinationResults: [], writeFailure: nil, stopped: true)
         }
 
         // EOF: fsync + close every destination, then rename temps into place.
@@ -131,7 +163,8 @@ enum CopyPipeline {
                 return FileCopyOutcome(
                     sourceHash: sourceHash,
                     destinationResults: [],
-                    writeFailure: "rename failed for \(o.finalURL.path): \(error)"
+                    writeFailure: "rename failed for \(o.finalURL.path): \(error)",
+                    stopped: false
                 )
             }
         }
@@ -143,8 +176,19 @@ enum CopyPipeline {
         }
 
         var results: [DestinationCopyResult] = []
+        var stoppedDuringVerify = false
         for o in opened {
-            let outcome = verify(finalPath: o.finalURL.path, expectedHash: sourceHash, chunkSize: chunkSize)
+            // Cooperative pause/cancel checked between destinations too, not just
+            // between chunks within one destination's verify read.
+            if config.shouldStop() {
+                stoppedDuringVerify = true
+                break
+            }
+            let outcome = verify(finalPath: o.finalURL.path, expectedHash: sourceHash, chunkSize: chunkSize, config: config)
+            if outcome.stopped {
+                stoppedDuringVerify = true
+                break
+            }
             results.append(
                 DestinationCopyResult(
                     destinationId: o.target.destinationId,
@@ -157,33 +201,48 @@ enum CopyPipeline {
             )
         }
 
-        return FileCopyOutcome(sourceHash: sourceHash, destinationResults: results, writeFailure: nil)
+        if stoppedDuringVerify {
+            // A task is only `done` once every destination is fully verified — a stop
+            // mid-verify means a full redo, so every already-renamed final file
+            // (verified or not yet checked) is deleted, not just `.copying` temps.
+            for o in opened {
+                try? fm.removeItem(at: o.finalURL)
+            }
+            return FileCopyOutcome(sourceHash: sourceHash, destinationResults: [], writeFailure: nil, stopped: true)
+        }
+
+        return FileCopyOutcome(sourceHash: sourceHash, destinationResults: results, writeFailure: nil, stopped: false)
     }
 
     private static func verify(
         finalPath: String,
         expectedHash: String,
-        chunkSize: Int
-    ) -> (verified: Bool, hash: String?, errorMessage: String?) {
+        chunkSize: Int,
+        config: CopyEngineConfig
+    ) -> (verified: Bool, hash: String?, errorMessage: String?, stopped: Bool) {
         guard let handle = FileHandle(forReadingAtPath: finalPath) else {
-            return (false, nil, "could not reopen destination for verification")
+            return (false, nil, "could not reopen destination for verification", false)
         }
         defer { try? handle.close() }
 
         let hasher = StreamingXXH64()
         do {
             while true {
+                if config.shouldStop() {
+                    return (false, nil, nil, true)
+                }
                 guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
                 hasher.update(chunk)
+                config.onChunk?()
             }
         } catch {
-            return (false, nil, "read error during verification: \(error)")
+            return (false, nil, "read error during verification: \(error)", false)
         }
 
         let hash = hasher.hexDigest
         if hash == expectedHash {
-            return (true, hash, nil)
+            return (true, hash, nil, false)
         }
-        return (false, hash, "hash mismatch")
+        return (false, hash, "hash mismatch", false)
     }
 }
