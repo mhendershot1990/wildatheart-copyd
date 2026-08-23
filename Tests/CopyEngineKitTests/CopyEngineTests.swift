@@ -218,7 +218,49 @@ final class CopyEngineTests: XCTestCase {
         }
     }
 
-    // MARK: 4. Index mode
+    // MARK: 4. Milestone 8 — thumbState registration by mediaKind
+
+    /// `createJob` must leave video/image rows `pending` (so `ThumbnailService`
+    /// will pick them up) and everything else — audio, sidecar, and unrecognized
+    /// ("other") extensions — `unsupported` from the start, per
+    /// `CopyEngine.initialThumbState`. Uses a small hand-built fixture (rather
+    /// than `FixtureCard`, which only has video + sidecar files) to get all five
+    /// `MediaKind`s in one job.
+    func testCreateJobSetsThumbStateByMediaKind() async throws {
+        let sourceParent = try makeTempDir()
+        let root = sourceParent.appendingPathComponent("ThumbStateFixture", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data([0]).write(to: root.appendingPathComponent("clip.mov"))
+        try Data([0]).write(to: root.appendingPathComponent("photo.jpg"))
+        try Data([0]).write(to: root.appendingPathComponent("sound.wav"))
+        try Data([0]).write(to: root.appendingPathComponent("notes.xml"))
+        try Data([0]).write(to: root.appendingPathComponent("misc.xyz123"))
+
+        let bundle = try makeBundle()
+        let engine = CopyEngine(bundle: bundle)
+
+        let jobId = try await engine.createJob(
+            source: root,
+            destinations: [],
+            label: "thumbstate",
+            targetFolderId: LibraryBundle.rootFolderID,
+            mode: .index
+        )
+
+        guard let createdJob = try job(jobId, in: bundle), let assetId = createdJob.assetId else {
+            return XCTFail("job/asset missing")
+        }
+        let fileRows = try files(assetId: assetId, in: bundle)
+        let stateByName = Dictionary(uniqueKeysWithValues: fileRows.map { ($0.fileName, $0.thumbState) })
+
+        XCTAssertEqual(stateByName["clip.mov"], .pending, "video files must start pending")
+        XCTAssertEqual(stateByName["photo.jpg"], .pending, "image files must start pending")
+        XCTAssertEqual(stateByName["sound.wav"], .unsupported, "audio files must start unsupported")
+        XCTAssertEqual(stateByName["notes.xml"], .unsupported, "sidecar files must start unsupported")
+        XCTAssertEqual(stateByName["misc.xyz123"], .unsupported, "unrecognized ('other') files must start unsupported")
+    }
+
+    // MARK: 5. Index mode
 
     func testIndexModeHashesOnlyNoFilesWritten() async throws {
         let sourceParent = try makeTempDir()

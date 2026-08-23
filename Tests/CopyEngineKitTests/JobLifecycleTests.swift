@@ -422,6 +422,80 @@ final class JobLifecycleTests: XCTestCase {
         }
     }
 
+    // MARK: 4b. Milestone 8 — suspend for volume loss, then resume
+
+    /// Mirrors `testPauseThenResumeCompletesWithoutRedoingDoneFiles` exactly,
+    /// substituting `suspendForVolumeLoss` for `pause` and asserting `.suspended`
+    /// instead of `.paused` — the whole point of M8's engine change is that this
+    /// is `pause`'s sibling with a different terminal label, not new machinery,
+    /// so the same coordination trick (a `ChunkGate` landing the call mid-file)
+    /// and the same assertions apply.
+    func testSuspendForVolumeLossMidCopyThenResumeCompletes() async throws {
+        let sourceParent = try makeTempDir()
+        let layout = try SmallFixture.make(in: sourceParent, fileCount: 3)
+        let dest1 = try makeTempDir().appendingPathComponent("dest1", isDirectory: true)
+        let dest2 = try makeTempDir().appendingPathComponent("dest2", isDirectory: true)
+
+        let bundle = try makeBundle()
+        let gate = ChunkGate(triggerAt: 4) // 1st file's 3 calls (copy+2 verifies), then 2nd file's copy call.
+        let config = CopyEngineConfig(chunkSize: 256 * 1024, maxConcurrentFiles: 1, onChunk: { gate.onChunk() })
+        let engine = CopyEngine(bundle: bundle, config: config)
+
+        let jobId = try await engine.createJob(
+            source: layout.rootURL,
+            destinations: [dest1, dest2],
+            label: "volume-loss",
+            targetFolderId: LibraryBundle.rootFolderID,
+            mode: .offload
+        )
+
+        try await engine.start(jobId: jobId)
+        gate.reached.wait()
+
+        let suspendTask = Task { await engine.suspendForVolumeLoss(jobId: jobId) }
+        gate.release.signal()
+        await suspendTask.value
+
+        guard let suspendedJob = try job(jobId, in: bundle) else { return XCTFail("job vanished") }
+        XCTAssertEqual(suspendedJob.state, .suspended)
+
+        XCTAssertTrue(findCopyingFiles(under: dest1).isEmpty, "no .copying partials must survive a volume-loss suspend")
+        XCTAssertTrue(findCopyingFiles(under: dest2).isEmpty)
+
+        let tasksAfterSuspend = try tasks(for: jobId, in: bundle)
+        XCTAssertEqual(tasksAfterSuspend.count, layout.mediaRelativePaths.count)
+        XCTAssertTrue(
+            tasksAfterSuspend.allSatisfy { $0.state == .pending || $0.state == .done },
+            "no task may be left `.copying`/`.verifying` after a volume-loss suspend"
+        )
+        XCTAssertTrue(tasksAfterSuspend.contains { $0.state == .done }, "the first file should have finished before the gate tripped")
+        XCTAssertTrue(tasksAfterSuspend.contains { $0.state == .pending })
+
+        for task in tasksAfterSuspend where task.state == .pending {
+            let ctds = try taskDestinations(taskId: task.id, in: bundle)
+            XCTAssertTrue(
+                ctds.allSatisfy { $0.state == .pending },
+                "an interrupted task's destinations must be reset to pending"
+            )
+        }
+
+        try await engine.resume(jobId: jobId)
+        let finalState = try await engine.awaitJob(jobId: jobId)
+        XCTAssertEqual(finalState, .completed)
+
+        guard let finishedJob = try job(jobId, in: bundle) else { return XCTFail("job vanished") }
+        XCTAssertNil(finishedJob.errorSummary)
+        XCTAssertEqual(finishedJob.filesDone, layout.mediaRelativePaths.count)
+
+        let finalTasks = try tasks(for: jobId, in: bundle)
+        XCTAssertTrue(finalTasks.allSatisfy { $0.state == .done })
+        for task in finalTasks {
+            assertByteIdentical(task, destinationRoots: [dest1, dest2])
+            let ctds = try taskDestinations(taskId: task.id, in: bundle)
+            XCTAssertTrue(ctds.allSatisfy { $0.state == .verified })
+        }
+    }
+
     // MARK: 4. Serial queue
 
     func testSecondJobStaysScheduledWhileFirstRuns() async throws {

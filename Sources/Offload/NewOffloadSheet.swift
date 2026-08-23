@@ -207,6 +207,7 @@ struct NewOffloadSheet: View {
                     mode: mode
                 )
                 try await engine.start(jobId: jobId)
+                model.kickThumbnails()
                 model.selectedTab = .transfer
                 dismiss()
             } catch {

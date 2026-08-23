@@ -3,6 +3,7 @@ import CopyEngineKit
 import Foundation
 import LibraryKit
 import Observation
+import ThumbnailKit
 
 /// The app's single "which tab" switch. Content changes below the top pane;
 /// the top pane itself never changes.
@@ -41,6 +42,18 @@ final class AppModel {
     /// mid-way through stays exactly where M4's crash-recovery design already
     /// expects an interrupted job to be found on next open).
     private(set) var engine: CopyEngine?
+
+    /// Generates thumbnails (+ a few metadata fields) for `pending` files in the
+    /// background. Created/started alongside `engine` when a library opens,
+    /// stopped and dropped on close — same simplest-teardown reasoning as `engine`
+    /// (`ThumbnailService` has no other explicit shutdown API beyond `stop()`,
+    /// which this does call, unlike `engine`, since `stop()` is cheap and available).
+    private(set) var thumbnailService: ThumbnailService?
+
+    /// Watches for the source/destination volumes of running jobs disappearing
+    /// (auto-suspend) or reappearing (resume prompt) while this library is open.
+    /// Owned the same way as `engine`/`thumbnailService`.
+    private(set) var volumeMonitor: VolumeMonitor?
 
     var libraryName: String { bundle?.name ?? "No Library" }
 
@@ -124,18 +137,28 @@ final class AppModel {
     }
 
     func closeLibrary() {
+        if let thumbnailService {
+            Task { await thumbnailService.stop() }
+        }
         bundle = nil
         queries = nil
         engine = nil
+        thumbnailService = nil
+        volumeMonitor = nil
         interruptedJobIds = []
         resetSelection()
     }
 
     private func setBundle(_ bundle: LibraryBundle) {
         self.bundle = bundle
-        self.queries = LibraryQueries(dbPool: bundle.dbPool)
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+        self.queries = queries
         let engine = CopyEngine(bundle: bundle)
         self.engine = engine
+        let thumbnailService = ThumbnailService(dbPool: bundle.dbPool, thumbnailsURL: bundle.thumbnailsURL)
+        self.thumbnailService = thumbnailService
+        Task { await thumbnailService.start() }
+        self.volumeMonitor = VolumeMonitor(queries: queries, engine: engine)
         resetSelection()
         addToRecents(bundle.bundleURL.path)
 
@@ -143,6 +166,14 @@ final class AppModel {
         // any cross-actor call from a non-isolated context is awaited — hence
         // the detached task rather than blocking `setBundle` itself.
         Task { await self.checkForInterruptedJobs(engine: engine) }
+    }
+
+    /// Wakes the thumbnail service immediately after registering new files
+    /// (`createJob`) rather than waiting out its idle-poll cadence. Called by the
+    /// new-offload sheet and "Re-run" right after `engine.start(jobId:)`.
+    func kickThumbnails() {
+        guard let thumbnailService else { return }
+        Task { await thumbnailService.kick() }
     }
 
     private func checkForInterruptedJobs(engine: CopyEngine) async {

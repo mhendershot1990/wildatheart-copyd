@@ -37,12 +37,47 @@ struct ShellView: View {
                 "didn't finish before the app last closed. Resume now?"
             )
         }
+        .alert(
+            "Volume Removed",
+            isPresented: suspendedNoticePresented
+        ) {
+            Button("OK", role: .cancel) { model.volumeMonitor?.dismissSuspendedNotice() }
+        } message: {
+            if let notice = model.volumeMonitor?.suspendedNotice {
+                Text("Volume \"\(notice.volumeName)\" was removed — \"\(notice.jobLabel)\" was suspended.")
+            }
+        }
+        .alert(
+            "Volume Reconnected",
+            isPresented: reconnectPromptPresented
+        ) {
+            Button("Resume") { model.volumeMonitor?.resumePromptedJob() }
+            Button("Later", role: .cancel) { model.volumeMonitor?.dismissReconnectPrompt() }
+        } message: {
+            if let prompt = model.volumeMonitor?.reconnectPrompt {
+                Text("Volume \"\(prompt.volumeName)\" reconnected. Resume \"\(prompt.jobLabel)\"?")
+            }
+        }
     }
 
     private var interruptedPromptPresented: Binding<Bool> {
         Binding(
             get: { !model.interruptedJobIds.isEmpty },
             set: { isPresented in if !isPresented { model.dismissInterruptedJobsPrompt() } }
+        )
+    }
+
+    private var suspendedNoticePresented: Binding<Bool> {
+        Binding(
+            get: { model.volumeMonitor?.suspendedNotice != nil },
+            set: { isPresented in if !isPresented { model.volumeMonitor?.dismissSuspendedNotice() } }
+        )
+    }
+
+    private var reconnectPromptPresented: Binding<Bool> {
+        Binding(
+            get: { model.volumeMonitor?.reconnectPrompt != nil },
+            set: { isPresented in if !isPresented { model.volumeMonitor?.dismissReconnectPrompt() } }
         )
     }
 

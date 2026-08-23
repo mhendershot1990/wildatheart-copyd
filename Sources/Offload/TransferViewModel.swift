@@ -72,6 +72,7 @@ final class TransferViewModel {
                     mode: job.mode
                 )
                 try await engine.start(jobId: newJobId)
+                model.kickThumbnails()
                 model.selectedTab = .transfer
                 self.selectedJobId = newJobId
             } catch {

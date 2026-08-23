@@ -119,7 +119,7 @@ public actor CopyEngine {
                     sizeBytes: scannedFile.sizeBytes,
                     modDate: scannedFile.modDate,
                     mediaKind: scannedFile.mediaKind,
-                    thumbState: .none
+                    thumbState: Self.initialThumbState(for: scannedFile.mediaKind)
                 ).insert(db)
             }
 
@@ -165,6 +165,24 @@ public actor CopyEngine {
         }
 
         return jobId
+    }
+
+    /// Milestone 8: `ThumbnailKit` only ever processes rows left `pending` here —
+    /// video/image files get a thumbnail attempt, everything else (audio, sidecar,
+    /// other) is `unsupported` from the start so it's never even considered.
+    ///
+    /// Tradeoff, noted per the milestone: thumbnails are generated from the SOURCE
+    /// (`asset.originPath`), not a destination copy, even for `.offload` jobs — the
+    /// source is still mounted at job-creation time, and this keeps `ThumbnailKit`
+    /// decoupled from any particular job's destination set (an index job has none).
+    /// If the source card is ejected before `ThumbnailService` reaches a given
+    /// `pending` row, that row ends up `failed` — which is retryable (reset it back
+    /// to `pending`) but v1 has no automatic retry loop for it.
+    private static func initialThumbState(for mediaKind: MediaKind) -> ThumbState {
+        switch mediaKind {
+        case .video, .image: return .pending
+        case .audio, .sidecar, .other: return .unsupported
+        }
     }
 
     // MARK: - Serial queue
@@ -222,6 +240,18 @@ public actor CopyEngine {
         await requestStop(jobId: jobId, target: .cancelled)
     }
 
+    /// Milestone 8: the same cooperative stop + partial-output cleanup as `pause`,
+    /// but for a volume (source or destination) that just disappeared out from under
+    /// a running job — `VolumeMonitor` calls this on unmount — rather than a
+    /// user-initiated pause. Lands on `.suspended` instead of `.paused`; `resume`
+    /// accepts either. Reuses `requestStop` as-is: `.suspended` is already both the
+    /// transitional state `requestStop` writes for any running-job stop *and* a valid
+    /// `target`, so this needs no changes there — it's `pause`/`cancel`'s sibling with
+    /// a different terminal label, not a new code path.
+    public func suspendForVolumeLoss(jobId: String) async {
+        await requestStop(jobId: jobId, target: .suspended)
+    }
+
     /// Shared pause/cancel implementation.
     ///
     /// DB-first ordering: this first writes the *intent* — `.paused`/`.cancelled`
@@ -271,15 +301,22 @@ public actor CopyEngine {
         }
     }
 
-    /// Polls until `jobId` leaves the `.running`/`.suspended` window. Simplest-correct
-    /// choice for M4: a short sleep loop, rather than a continuation registry that
+    /// Waits until `jobId` is no longer the job `driveQueue` is actively driving —
+    /// i.e. until `runJob` has fully returned, final DB write and all. Simplest-
+    /// correct choice for M4: a short poll, rather than a continuation registry that
     /// would need to cover every exit path (`paused`/`cancelled`/`completed`/`failed`).
+    ///
+    /// M4 originally polled the job's own DB `state` instead of `runningJobId`
+    /// (looping while it read `.running`/`.suspended`). Milestone 8's
+    /// `suspendForVolumeLoss` breaks that: its target *and* the transitional value
+    /// `requestStop` writes while a stop is in flight are both `.suspended`, so
+    /// polling raw state could never tell "still stopping" apart from "settled,
+    /// waiting to be resumed" and would spin forever. `runningJobId` has no such
+    /// ambiguity — `driveQueue` clears it only once `runJob` (including its final
+    /// write) has completely finished, whatever state it landed on — so this now
+    /// polls that instead, which is simpler besides (no DB round-trip per poll).
     private func waitUntilNoLongerActive(jobId: String) async {
-        while true {
-            let state = try? await bundle.dbPool.read { db in
-                try CopyJobRecord.fetchOne(db, key: jobId)?.state
-            }
-            guard let state, state == .running || state == .suspended else { return }
+        while runningJobId == jobId {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
     }
@@ -289,14 +326,18 @@ public actor CopyEngine {
     /// (and their `copyTaskDestination` rows reset to `pending`); `done` tasks are
     /// skipped. Writes the job to `.scheduled` and hands it to the same serial queue
     /// `start` uses — `runJob` itself flips it to `.running` once it's actually next.
-    /// Throws `.jobNotFound` / `.jobNotPaused` without changing anything if the job
-    /// doesn't exist or isn't currently paused.
+    /// Also accepts a `.suspended` job (Milestone 8's `suspendForVolumeLoss`, or one
+    /// left `.suspended` by `recoverInterruptedJobs` after a crash) — from here on out
+    /// `.suspended` is handled identically to `.paused`, since both describe a job
+    /// with a clean, already-reset set of pending tasks waiting to be re-queued; only
+    /// how it *got* there differs. Throws `.jobNotFound` / `.jobNotPaused` without
+    /// changing anything if the job doesn't exist or isn't currently paused/suspended.
     public func resume(jobId: String) async throws {
         try await bundle.dbPool.write { db in
             guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else {
                 throw CopyEngineError.jobNotFound(jobId)
             }
-            guard job.state == .paused else {
+            guard job.state == .paused || job.state == .suspended else {
                 throw CopyEngineError.jobNotPaused(jobId)
             }
 
