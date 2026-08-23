@@ -1,8 +1,432 @@
 import XCTest
+import GRDB
 @testable import LibraryKit
 
 final class LibraryKitTests: XCTestCase {
-    func testAppInfoName() {
-        XCTAssertEqual(AppInfo.appName, "Offload")
+    // MARK: - Fixtures
+
+    /// A fresh `.offloadlib` URL in the system temp directory. Not created on disk.
+    private func makeBundleURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("offloadlib")
+    }
+
+    /// Creates a bundle at a fresh temp URL and schedules its cleanup at test teardown.
+    private func makeBundle() throws -> LibraryBundle {
+        let url = makeBundleURL()
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: url)
+        }
+        return try LibraryBundle.create(at: url)
+    }
+
+    private func insert<T: PersistableRecord>(_ record: T, in pool: DatabasePool) throws {
+        try pool.write { db in try record.insert(db) }
+    }
+
+    private func makeAsset(
+        id: String = UUID().uuidString,
+        folderId: String,
+        name: String = "Asset"
+    ) -> AssetRecord {
+        AssetRecord(
+            id: id,
+            folderId: folderId,
+            name: name,
+            kind: .folder,
+            originPath: "/Volumes/Fixture/\(name)",
+            registeredAt: Date(),
+            registrationMode: .indexed
+        )
+    }
+
+    private func makeFile(
+        id: String = UUID().uuidString,
+        assetId: String,
+        relativePath: String,
+        fileName: String,
+        ext: String = "mov",
+        sizeBytes: Int64,
+        mediaKind: MediaKind = .video,
+        xxh64: String? = nil
+    ) -> FileRecord {
+        FileRecord(
+            id: id,
+            assetId: assetId,
+            relativePath: relativePath,
+            fileName: fileName,
+            ext: ext,
+            sizeBytes: sizeBytes,
+            mediaKind: mediaKind,
+            xxh64: xxh64
+        )
+    }
+
+    // MARK: 1. Bundle create/open round-trip
+
+    func testBundleCreateOpenRoundTrip() throws {
+        let url = makeBundleURL()
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+
+        let created = try LibraryBundle.create(at: url)
+        XCTAssertEqual(created.name, url.deletingPathExtension().lastPathComponent)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: created.thumbnailsURL.path))
+
+        let rootFolder = try created.dbPool.read { db in try FolderRecord.fetchOne(db, key: "root") }
+        XCTAssertEqual(rootFolder?.name, "Library")
+        XCTAssertNil(rootFolder?.parentId)
+
+        let reopened = try LibraryBundle.open(url: url)
+        XCTAssertEqual(reopened.name, created.name)
+        let rootAgain = try reopened.dbPool.read { db in try FolderRecord.fetchOne(db, key: "root") }
+        XCTAssertEqual(rootAgain?.id, "root")
+
+        let missingURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("offloadlib")
+        XCTAssertThrowsError(try LibraryBundle.open(url: missingURL)) { error in
+            XCTAssertEqual(error as? LibraryError, .bundleNotFound(missingURL))
+        }
+    }
+
+    // MARK: 2. Folder CRUD + tree
+
+    func testFolderCRUDAndTree() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let folderA = try queries.createFolder(name: "A", parentId: LibraryBundle.rootFolderID)
+        let folderB = try queries.createFolder(name: "B", parentId: folderA.id)
+        let asset = makeAsset(folderId: folderB.id, name: "Card 1")
+        try insert(asset, in: bundle.dbPool)
+
+        var tree = try queries.folderTree()
+        XCTAssertEqual(tree.folder.id, LibraryBundle.rootFolderID)
+        XCTAssertEqual(tree.subfolders.count, 1)
+        XCTAssertEqual(tree.subfolders[0].folder.name, "A")
+        XCTAssertEqual(tree.subfolders[0].subfolders.count, 1)
+        XCTAssertEqual(tree.subfolders[0].subfolders[0].folder.name, "B")
+        XCTAssertEqual(tree.subfolders[0].subfolders[0].assets.map(\.id), [asset.id])
+        XCTAssertEqual(tree.subfolders[0].assets.count, 0)
+
+        try queries.renameFolder(id: folderA.id, to: "A-renamed")
+        tree = try queries.folderTree()
+        XCTAssertEqual(tree.subfolders[0].folder.name, "A-renamed")
+
+        // B still has the asset in it -> deleting it must fail.
+        XCTAssertThrowsError(try queries.deleteFolder(id: folderB.id)) { error in
+            XCTAssertEqual(error as? LibraryError, .folderNotEmpty(id: folderB.id))
+        }
+
+        // Root can never be deleted.
+        XCTAssertThrowsError(try queries.deleteFolder(id: LibraryBundle.rootFolderID)) { error in
+            XCTAssertEqual(error as? LibraryError, .cannotDeleteRoot)
+        }
+
+        // Remove the asset, then the now-empty leaf folder deletes cleanly.
+        try queries.deleteAsset(id: asset.id)
+        try queries.deleteFolder(id: folderB.id)
+
+        tree = try queries.folderTree()
+        XCTAssertEqual(tree.subfolders[0].subfolders.count, 0)
+    }
+
+    // MARK: 3. moveAsset
+
+    func testMoveAssetLeavesFilesUntouched() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let folderA = try queries.createFolder(name: "A", parentId: LibraryBundle.rootFolderID)
+        let folderB = try queries.createFolder(name: "B", parentId: LibraryBundle.rootFolderID)
+        let asset = makeAsset(folderId: folderA.id, name: "Card 1")
+        try insert(asset, in: bundle.dbPool)
+
+        let files = (0..<5).map { i in
+            makeFile(assetId: asset.id, relativePath: "clip\(i).mov", fileName: "clip\(i).mov", sizeBytes: 1000)
+        }
+        for file in files { try insert(file, in: bundle.dbPool) }
+
+        try queries.moveAsset(id: asset.id, toFolder: folderB.id)
+
+        let movedAsset = try bundle.dbPool.read { db in try AssetRecord.fetchOne(db, key: asset.id) }
+        XCTAssertEqual(movedAsset?.folderId, folderB.id)
+
+        let filesAfter = try bundle.dbPool.read { db in
+            try FileRecord.filter(Column("assetId") == asset.id).fetchAll(db)
+        }
+        XCTAssertEqual(Set(filesAfter.map(\.id)), Set(files.map(\.id)))
+        XCTAssertTrue(filesAfter.allSatisfy { $0.assetId == asset.id })
+    }
+
+    // MARK: 4. Cascade delete
+
+    func testDeleteAssetCascadesFilesAndInstances() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let asset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Card 1")
+        try insert(asset, in: bundle.dbPool)
+
+        let file = makeFile(assetId: asset.id, relativePath: "clip0.mov", fileName: "clip0.mov", sizeBytes: 2000)
+        try insert(file, in: bundle.dbPool)
+
+        let instance = FileInstanceRecord(
+            id: UUID().uuidString,
+            fileId: file.id,
+            rootPath: "/Volumes/Dest",
+            absolutePath: "/Volumes/Dest/clip0.mov",
+            xxh64: "deadbeef",
+            verifiedAt: Date(),
+            status: .verified
+        )
+        try insert(instance, in: bundle.dbPool)
+
+        try queries.deleteAsset(id: asset.id)
+
+        let fileCount = try bundle.dbPool.read { db in
+            try FileRecord.filter(Column("assetId") == asset.id).fetchCount(db)
+        }
+        let instanceCount = try bundle.dbPool.read { db in
+            try FileInstanceRecord.filter(Column("fileId") == file.id).fetchCount(db)
+        }
+        XCTAssertEqual(fileCount, 0)
+        XCTAssertEqual(instanceCount, 0)
+    }
+
+    // MARK: 5. Pagination
+
+    func testFilesPagePaginationAllSortsAndDirections() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let assetA = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Asset A")
+        let assetB = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Asset B")
+        try insert(assetA, in: bundle.dbPool)
+        try insert(assetB, in: bundle.dbPool)
+
+        var allFiles: [FileRecord] = []
+        for i in 0..<1000 {
+            let assetId = (i % 2 == 0) ? assetA.id : assetB.id
+            let name = String(format: "file_%04d.mov", i)
+            // Intentionally create ties: size only varies across 37 buckets.
+            let size = Int64(i % 37) * 1000
+            allFiles.append(
+                makeFile(assetId: assetId, relativePath: name, fileName: name, sizeBytes: size)
+            )
+        }
+        try bundle.dbPool.write { db in
+            for file in allFiles { try file.insert(db) }
+        }
+
+        let assetIds = [assetA.id, assetB.id]
+
+        func fetchAllPages(sort: FileSort) throws -> [FileRecord] {
+            var results: [FileRecord] = []
+            var anchor: FileAnchor?
+            while true {
+                let batch = try queries.filesPage(assetIds: assetIds, sort: sort, limit: 100, after: anchor)
+                if batch.isEmpty { break }
+                results.append(contentsOf: batch)
+                anchor = FileAnchor(record: batch.last!, sort: sort)
+            }
+            return results
+        }
+
+        func assertCorrectPage(
+            sort: FileSort,
+            expectedOrder: (FileRecord, FileRecord) -> Bool
+        ) throws {
+            let paged = try fetchAllPages(sort: sort)
+            XCTAssertEqual(paged.count, allFiles.count, "page union should cover every row exactly once")
+            XCTAssertEqual(Set(paged.map(\.id)).count, allFiles.count, "no duplicates across pages")
+
+            let expected = allFiles.sorted(by: expectedOrder)
+            XCTAssertEqual(paged.map(\.id), expected.map(\.id), "global ordering (with id tiebreak) must match")
+        }
+
+        try assertCorrectPage(sort: .name(ascending: true)) { $0.fileName < $1.fileName }
+        try assertCorrectPage(sort: .name(ascending: false)) { $0.fileName > $1.fileName }
+        try assertCorrectPage(sort: .size(ascending: true)) {
+            $0.sizeBytes != $1.sizeBytes ? $0.sizeBytes < $1.sizeBytes : $0.id < $1.id
+        }
+        try assertCorrectPage(sort: .size(ascending: false)) {
+            $0.sizeBytes != $1.sizeBytes ? $0.sizeBytes > $1.sizeBytes : $0.id > $1.id
+        }
+    }
+
+    // MARK: 6. aggregate + fileCountAndBytes
+
+    func testAggregateAndFileCountAndBytes() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let asset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Mixed")
+        try insert(asset, in: bundle.dbPool)
+
+        // 3 videos (2 hashed, 1 not), 2 images (both hashed), 1 audio (not hashed).
+        let video1 = makeFile(
+            assetId: asset.id, relativePath: "v1.mov", fileName: "v1.mov",
+            sizeBytes: 1_000_000, mediaKind: .video, xxh64: "aaaa"
+        )
+        let video2 = makeFile(
+            assetId: asset.id, relativePath: "v2.mov", fileName: "v2.mov",
+            sizeBytes: 2_000_000, mediaKind: .video, xxh64: "bbbb"
+        )
+        let video3 = makeFile(
+            assetId: asset.id, relativePath: "v3.mov", fileName: "v3.mov",
+            sizeBytes: 500_000, mediaKind: .video, xxh64: nil
+        )
+        let image1 = makeFile(
+            assetId: asset.id, relativePath: "i1.jpg", fileName: "i1.jpg", ext: "jpg",
+            sizeBytes: 10_000, mediaKind: .image, xxh64: "cccc"
+        )
+        let image2 = makeFile(
+            assetId: asset.id, relativePath: "i2.jpg", fileName: "i2.jpg", ext: "jpg",
+            sizeBytes: 20_000, mediaKind: .image, xxh64: "dddd"
+        )
+        let audio1 = makeFile(
+            assetId: asset.id, relativePath: "a1.wav", fileName: "a1.wav", ext: "wav",
+            sizeBytes: 5_000, mediaKind: .audio, xxh64: nil
+        )
+        let files = [video1, video2, video3, image1, image2, audio1]
+        try bundle.dbPool.write { db in
+            for file in files { try file.insert(db) }
+        }
+
+        // Verified instances for video1 and image1 only.
+        for file in [video1, image1] {
+            let instance = FileInstanceRecord(
+                id: UUID().uuidString,
+                fileId: file.id,
+                rootPath: "/Volumes/Dest",
+                absolutePath: "/Volumes/Dest/\(file.fileName)",
+                xxh64: file.xxh64 ?? "0000",
+                verifiedAt: Date(),
+                status: .verified
+            )
+            try insert(instance, in: bundle.dbPool)
+        }
+        // A failed (non-verified) instance for video3, which must not count as verified.
+        try insert(
+            FileInstanceRecord(
+                id: UUID().uuidString,
+                fileId: video3.id,
+                rootPath: "/Volumes/Dest",
+                absolutePath: "/Volumes/Dest/v3.mov",
+                xxh64: "eeee",
+                verifiedAt: nil,
+                status: .failed
+            ),
+            in: bundle.dbPool
+        )
+
+        let expectedTotalBytes = files.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        let (count, bytes) = try queries.fileCountAndBytes(assetIds: [asset.id])
+        XCTAssertEqual(count, files.count)
+        XCTAssertEqual(bytes, expectedTotalBytes)
+
+        let aggregate = try queries.aggregate(assetIds: [asset.id])
+        XCTAssertEqual(aggregate.fileCount, files.count)
+        XCTAssertEqual(aggregate.totalBytes, expectedTotalBytes)
+        XCTAssertEqual(aggregate.countsByMediaKind[.video], 3)
+        XCTAssertEqual(aggregate.countsByMediaKind[.image], 2)
+        XCTAssertEqual(aggregate.countsByMediaKind[.audio], 1)
+        XCTAssertEqual(aggregate.hashedCount, 4) // video1, video2, image1, image2
+        XCTAssertEqual(aggregate.verifiedFileCount, 2) // video1, image1
+
+        // Empty selection short-circuits to zero without touching the database.
+        let empty = try queries.aggregate(assetIds: [])
+        XCTAssertEqual(empty, SelectionAggregate(fileCount: 0, totalBytes: 0, countsByMediaKind: [:], hashedCount: 0, verifiedFileCount: 0))
+    }
+
+    // MARK: 7. assetIds(inFolderRecursive:)
+
+    func testAssetIdsInFolderRecursive() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let folderA = try queries.createFolder(name: "A", parentId: LibraryBundle.rootFolderID)
+        let folderA1 = try queries.createFolder(name: "A1", parentId: folderA.id)
+        let folderOther = try queries.createFolder(name: "Other", parentId: LibraryBundle.rootFolderID)
+
+        let assetRoot = makeAsset(folderId: LibraryBundle.rootFolderID, name: "RootAsset")
+        let assetA1 = makeAsset(folderId: folderA1.id, name: "NestedAsset")
+        let assetOther = makeAsset(folderId: folderOther.id, name: "OtherAsset")
+        try insert(assetRoot, in: bundle.dbPool)
+        try insert(assetA1, in: bundle.dbPool)
+        try insert(assetOther, in: bundle.dbPool)
+
+        let underA = try queries.assetIds(inFolderRecursive: folderA.id)
+        XCTAssertEqual(Set(underA), [assetA1.id])
+
+        let underRoot = try queries.assetIds(inFolderRecursive: LibraryBundle.rootFolderID)
+        XCTAssertEqual(Set(underRoot), [assetRoot.id, assetA1.id, assetOther.id])
+
+        let underOther = try queries.assetIds(inFolderRecursive: folderOther.id)
+        XCTAssertEqual(Set(underOther), [assetOther.id])
+    }
+
+    // MARK: 8. tasksPage + activeJobs/jobHistory
+
+    func testJobsAndTasksQueries() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let now = Date()
+        let scheduled = CopyJobRecord(
+            id: UUID().uuidString, createdAt: now, label: "Scheduled job",
+            state: .scheduled, mode: .offload, sourcePath: "/Volumes/Card1"
+        )
+        let running = CopyJobRecord(
+            id: UUID().uuidString, createdAt: now.addingTimeInterval(1), label: "Running job",
+            state: .running, mode: .offload, sourcePath: "/Volumes/Card2"
+        )
+        let completed = CopyJobRecord(
+            id: UUID().uuidString, createdAt: now.addingTimeInterval(2), label: "Completed job",
+            state: .completed, mode: .index, sourcePath: "/Volumes/Card3"
+        )
+        let failed = CopyJobRecord(
+            id: UUID().uuidString, createdAt: now.addingTimeInterval(3), label: "Failed job",
+            state: .failed, mode: .offload, sourcePath: "/Volumes/Card4"
+        )
+        for job in [scheduled, running, completed, failed] {
+            try insert(job, in: bundle.dbPool)
+        }
+
+        let active = try queries.activeJobs()
+        XCTAssertEqual(active.map(\.id), [scheduled.id, running.id])
+
+        let history = try queries.jobHistory(limit: 10)
+        XCTAssertEqual(history.map(\.id), [failed.id, completed.id])
+
+        let tasks = (0..<12).map { i in
+            CopyTaskRecord(
+                id: UUID().uuidString,
+                jobId: running.id,
+                sourcePath: "/Volumes/Card2/clip\(i).mov",
+                relativePath: "clip\(i).mov",
+                sizeBytes: 1000,
+                state: i.isMultiple(of: 2) ? .done : .pending
+            )
+        }
+        try bundle.dbPool.write { db in
+            for task in tasks { try task.insert(db) }
+        }
+
+        var allTasks: [CopyTaskRecord] = []
+        var anchor: String?
+        while true {
+            let batch = try queries.tasksPage(jobId: running.id, state: nil, limit: 5, after: anchor)
+            if batch.isEmpty { break }
+            allTasks.append(contentsOf: batch)
+            anchor = batch.last?.id
+        }
+        XCTAssertEqual(Set(allTasks.map(\.id)), Set(tasks.map(\.id)))
+
+        let pendingOnly = try queries.tasksPage(jobId: running.id, state: .pending, limit: 100, after: nil)
+        XCTAssertEqual(pendingOnly.count, tasks.filter { $0.state == .pending }.count)
+        XCTAssertTrue(pendingOnly.allSatisfy { $0.state == .pending })
     }
 }

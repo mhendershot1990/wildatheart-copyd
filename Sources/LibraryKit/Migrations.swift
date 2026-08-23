@@ -1,0 +1,160 @@
+import GRDB
+
+/// The library's schema migrations.
+enum Migrations {
+    /// Builds a `DatabaseMigrator` with all registered migrations, in order.
+    static func makeMigrator() -> DatabaseMigrator {
+        var migrator = DatabaseMigrator()
+
+        migrator.registerMigration("v1") { db in
+            try db.create(table: FolderRecord.databaseTableName) { t in
+                t.column("id", .text).primaryKey()
+                t.column("parentId", .text).references(FolderRecord.databaseTableName, onDelete: .restrict)
+                t.column("name", .text).notNull()
+                t.column("sortOrder", .integer).notNull().defaults(to: 0)
+            }
+            try db.create(
+                index: "idx_folder_parent",
+                on: FolderRecord.databaseTableName,
+                columns: ["parentId"],
+                ifNotExists: true
+            )
+
+            try db.create(table: AssetRecord.databaseTableName) { t in
+                t.column("id", .text).primaryKey()
+                t.column("folderId", .text).notNull()
+                    .references(FolderRecord.databaseTableName, onDelete: .restrict)
+                t.column("name", .text).notNull()
+                t.column("kind", .text).notNull().check { ["cameraCard", "folder"].contains($0) }
+                t.column("originVolumeName", .text)
+                t.column("originVolumeUUID", .text)
+                t.column("originPath", .text).notNull()
+                t.column("registeredAt", .datetime).notNull()
+                t.column("registrationMode", .text).notNull().check { ["offload", "indexed"].contains($0) }
+                t.column("totalBytes", .integer).notNull().defaults(to: 0)
+                t.column("fileCount", .integer).notNull().defaults(to: 0)
+                t.column("notes", .text)
+            }
+            try db.create(
+                index: "idx_asset_folder",
+                on: AssetRecord.databaseTableName,
+                columns: ["folderId"],
+                ifNotExists: true
+            )
+
+            try db.create(table: FileRecord.databaseTableName) { t in
+                t.column("id", .text).primaryKey()
+                t.column("assetId", .text).notNull()
+                    .references(AssetRecord.databaseTableName, onDelete: .cascade)
+                t.column("relativePath", .text).notNull()
+                t.column("fileName", .text).notNull()
+                t.column("ext", .text).notNull()
+                t.column("sizeBytes", .integer).notNull()
+                t.column("modDate", .datetime)
+                t.column("mediaKind", .text).notNull()
+                    .check { ["video", "image", "audio", "sidecar", "other"].contains($0) }
+                t.column("xxh64", .text)
+                t.column("hashedAt", .datetime)
+                t.column("thumbState", .text).notNull().defaults(to: "none")
+                    .check { ["none", "pending", "done", "unsupported", "failed"].contains($0) }
+                t.column("durationSec", .double)
+                t.column("codec", .text)
+                t.column("resolution", .text)
+                t.column("timecode", .text)
+                t.uniqueKey(["assetId", "relativePath"])
+            }
+            try db.create(
+                index: "idx_file_asset",
+                on: FileRecord.databaseTableName,
+                columns: ["assetId"],
+                ifNotExists: true
+            )
+            try db.create(
+                index: "idx_file_asset_name",
+                on: FileRecord.databaseTableName,
+                columns: ["assetId", "fileName"],
+                ifNotExists: true
+            )
+
+            try db.create(table: FileInstanceRecord.databaseTableName) { t in
+                t.column("id", .text).primaryKey()
+                t.column("fileId", .text).notNull()
+                    .references(FileRecord.databaseTableName, onDelete: .cascade)
+                t.column("rootPath", .text).notNull()
+                t.column("absolutePath", .text).notNull()
+                t.column("xxh64", .text).notNull()
+                t.column("verifiedAt", .datetime)
+                t.column("status", .text).notNull()
+                    .check { ["written", "verified", "failed"].contains($0) }
+            }
+            try db.create(
+                index: "idx_instance_file",
+                on: FileInstanceRecord.databaseTableName,
+                columns: ["fileId"],
+                ifNotExists: true
+            )
+
+            try db.create(table: CopyJobRecord.databaseTableName) { t in
+                t.column("id", .text).primaryKey()
+                t.column("createdAt", .datetime).notNull()
+                t.column("label", .text).notNull()
+                t.column("state", .text).notNull().check { [
+                    "scheduled", "running", "paused", "suspended", "cancelled", "failed", "completed",
+                ].contains($0) }
+                t.column("mode", .text).notNull().check { ["offload", "index"].contains($0) }
+                t.column("sourcePath", .text).notNull()
+                t.column("sourceVolumeUUID", .text)
+                t.column("assetId", .text).references(AssetRecord.databaseTableName)
+                t.column("bytesTotal", .integer).notNull().defaults(to: 0)
+                t.column("bytesDone", .integer).notNull().defaults(to: 0)
+                t.column("filesTotal", .integer).notNull().defaults(to: 0)
+                t.column("filesDone", .integer).notNull().defaults(to: 0)
+                t.column("startedAt", .datetime)
+                t.column("finishedAt", .datetime)
+                t.column("errorSummary", .text)
+            }
+
+            try db.create(table: CopyDestinationRecord.databaseTableName) { t in
+                t.column("id", .text).primaryKey()
+                t.column("jobId", .text).notNull()
+                    .references(CopyJobRecord.databaseTableName, onDelete: .cascade)
+                t.column("rootPath", .text).notNull()
+                t.column("volumeUUID", .text)
+            }
+
+            try db.create(table: CopyTaskRecord.databaseTableName) { t in
+                t.column("id", .text).primaryKey()
+                t.column("jobId", .text).notNull()
+                    .references(CopyJobRecord.databaseTableName, onDelete: .cascade)
+                t.column("fileId", .text).references(FileRecord.databaseTableName)
+                t.column("sourcePath", .text).notNull()
+                t.column("relativePath", .text).notNull()
+                t.column("sizeBytes", .integer).notNull()
+                t.column("state", .text).notNull()
+                    .check { ["pending", "copying", "verifying", "done", "failed"].contains($0) }
+                t.column("sourceXXH64", .text)
+                t.column("attempt", .integer).notNull().defaults(to: 0)
+                t.column("errorMessage", .text)
+            }
+            try db.create(
+                index: "idx_task_job_state",
+                on: CopyTaskRecord.databaseTableName,
+                columns: ["jobId", "state"],
+                ifNotExists: true
+            )
+
+            try db.create(table: CopyTaskDestinationRecord.databaseTableName) { t in
+                t.column("taskId", .text).notNull()
+                    .references(CopyTaskRecord.databaseTableName, onDelete: .cascade)
+                t.column("destinationId", .text).notNull()
+                    .references(CopyDestinationRecord.databaseTableName, onDelete: .cascade)
+                t.column("state", .text).notNull()
+                    .check { ["pending", "written", "verified", "failed"].contains($0) }
+                t.column("destXXH64", .text)
+                t.primaryKey(["taskId", "destinationId"])
+            }
+        }
+
+        return migrator
+    }
+}

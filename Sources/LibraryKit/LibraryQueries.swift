@@ -1,0 +1,401 @@
+import Foundation
+import GRDB
+
+// MARK: - Supporting types
+
+/// A folder in the library tree, together with its subfolders and the
+/// assets filed directly in it (assets are the tree's leaves).
+public struct FolderNode: Sendable {
+    public let folder: FolderRecord
+    public let subfolders: [FolderNode]
+    public let assets: [AssetRecord]
+
+    public init(folder: FolderRecord, subfolders: [FolderNode], assets: [AssetRecord]) {
+        self.folder = folder
+        self.subfolders = subfolders
+        self.assets = assets
+    }
+}
+
+/// Sort orders supported by `LibraryQueries.filesPage`.
+public enum FileSort: Sendable, Equatable {
+    case name(ascending: Bool)
+    case size(ascending: Bool)
+    case ext(ascending: Bool)
+    case modDate(ascending: Bool)
+
+    /// The underlying `file` column this sort orders by.
+    var column: String {
+        switch self {
+        case .name: return "fileName"
+        case .size: return "sizeBytes"
+        case .ext: return "ext"
+        case .modDate: return "modDate"
+        }
+    }
+
+    var ascending: Bool {
+        switch self {
+        case let .name(ascending), let .size(ascending), let .ext(ascending), let .modDate(ascending):
+            return ascending
+        }
+    }
+}
+
+/// The last row seen on a page of `filesPage` results, used as the keyset
+/// cursor for fetching the next page.
+public struct FileAnchor: Sendable {
+    public let key: DatabaseValue
+    public let id: String
+
+    public init(key: DatabaseValue, id: String) {
+        self.key = key
+        self.id = id
+    }
+
+    /// Builds the anchor from the last record of a page, given the sort that
+    /// produced that page.
+    public init(record: FileRecord, sort: FileSort) {
+        self.id = record.id
+        switch sort {
+        case .name:
+            self.key = record.fileName.databaseValue
+        case .size:
+            self.key = record.sizeBytes.databaseValue
+        case .ext:
+            self.key = record.ext.databaseValue
+        case .modDate:
+            self.key = record.modDate?.databaseValue ?? .null
+        }
+    }
+}
+
+/// Aggregate counts and totals over a selection of assets' files.
+public struct SelectionAggregate: Sendable, Equatable {
+    public var fileCount: Int
+    public var totalBytes: Int64
+    public var countsByMediaKind: [MediaKind: Int]
+    public var hashedCount: Int
+    public var verifiedFileCount: Int
+
+    public init(
+        fileCount: Int,
+        totalBytes: Int64,
+        countsByMediaKind: [MediaKind: Int],
+        hashedCount: Int,
+        verifiedFileCount: Int
+    ) {
+        self.fileCount = fileCount
+        self.totalBytes = totalBytes
+        self.countsByMediaKind = countsByMediaKind
+        self.hashedCount = hashedCount
+        self.verifiedFileCount = verifiedFileCount
+    }
+
+    static let zero = SelectionAggregate(
+        fileCount: 0, totalBytes: 0, countsByMediaKind: [:], hashedCount: 0, verifiedFileCount: 0
+    )
+}
+
+/// Job states that are not yet terminal.
+private let activeJobStates: [String] = [
+    JobState.scheduled.rawValue, JobState.running.rawValue, JobState.paused.rawValue, JobState.suspended.rawValue,
+]
+
+/// Job states that are terminal.
+private let terminalJobStates: [String] = [
+    JobState.cancelled.rawValue, JobState.failed.rawValue, JobState.completed.rawValue,
+]
+
+// MARK: - LibraryQueries
+
+/// All reads and writes the app performs against a library bundle's database.
+/// The UI never writes raw SQL directly — everything goes through here.
+public struct LibraryQueries: Sendable {
+    private let dbPool: DatabasePool
+
+    public init(dbPool: DatabasePool) {
+        self.dbPool = dbPool
+    }
+
+    // MARK: Folder tree
+
+    /// The whole folder tree, rooted at the library's root folder. Assumes the
+    /// tree is small enough to load in full.
+    public func folderTree() throws -> FolderNode {
+        try dbPool.read { db in try Self.fetchFolderTree(db) }
+    }
+
+    /// A `ValueObservation` that tracks the same fetch as `folderTree()`.
+    public func observeFolderTree() -> ValueObservation<ValueReducers.Fetch<FolderNode>> {
+        ValueObservation.tracking { db in try Self.fetchFolderTree(db) }
+    }
+
+    private static func fetchFolderTree(_ db: Database) throws -> FolderNode {
+        let folders = try FolderRecord.fetchAll(db)
+        let assets = try AssetRecord.fetchAll(db)
+        guard let root = folders.first(where: { $0.id == LibraryBundle.rootFolderID }) else {
+            throw LibraryError.notFound(id: LibraryBundle.rootFolderID)
+        }
+        return buildNode(for: root, allFolders: folders, allAssets: assets)
+    }
+
+    private static func buildNode(
+        for folder: FolderRecord,
+        allFolders: [FolderRecord],
+        allAssets: [AssetRecord]
+    ) -> FolderNode {
+        let subfolders = allFolders
+            .filter { $0.parentId == folder.id }
+            .sorted { ($0.sortOrder, $0.name) < ($1.sortOrder, $1.name) }
+            .map { buildNode(for: $0, allFolders: allFolders, allAssets: allAssets) }
+        let ownAssets = allAssets
+            .filter { $0.folderId == folder.id }
+            .sorted { $0.name < $1.name }
+        return FolderNode(folder: folder, subfolders: subfolders, assets: ownAssets)
+    }
+
+    // MARK: Folder CRUD
+
+    public func createFolder(name: String, parentId: String) throws -> FolderRecord {
+        try dbPool.write { db in
+            let folder = FolderRecord(id: UUID().uuidString, parentId: parentId, name: name, sortOrder: 0)
+            try folder.insert(db)
+            return folder
+        }
+    }
+
+    public func renameFolder(id: String, to name: String) throws {
+        try dbPool.write { db in
+            guard var folder = try FolderRecord.fetchOne(db, key: id) else {
+                throw LibraryError.notFound(id: id)
+            }
+            folder.name = name
+            try folder.update(db)
+        }
+    }
+
+    /// Deletes a folder. Blocks (throws `.folderNotEmpty`) if it still
+    /// contains subfolders or assets. The root folder can never be deleted.
+    public func deleteFolder(id: String) throws {
+        try dbPool.write { db in
+            if id == LibraryBundle.rootFolderID {
+                throw LibraryError.cannotDeleteRoot
+            }
+            guard let folder = try FolderRecord.fetchOne(db, key: id) else {
+                throw LibraryError.notFound(id: id)
+            }
+            let childFolderCount = try FolderRecord.filter(Column("parentId") == id).fetchCount(db)
+            let assetCount = try AssetRecord.filter(Column("folderId") == id).fetchCount(db)
+            guard childFolderCount == 0, assetCount == 0 else {
+                throw LibraryError.folderNotEmpty(id: id)
+            }
+            _ = try folder.delete(db)
+        }
+    }
+
+    // MARK: Asset mutation
+
+    public func moveAsset(id: String, toFolder folderId: String) throws {
+        try dbPool.write { db in
+            guard var asset = try AssetRecord.fetchOne(db, key: id) else {
+                throw LibraryError.notFound(id: id)
+            }
+            asset.folderId = folderId
+            try asset.update(db)
+        }
+    }
+
+    public func renameAsset(id: String, to name: String) throws {
+        try dbPool.write { db in
+            guard var asset = try AssetRecord.fetchOne(db, key: id) else {
+                throw LibraryError.notFound(id: id)
+            }
+            asset.name = name
+            try asset.update(db)
+        }
+    }
+
+    /// Deletes an asset; its files and file instances cascade via foreign keys.
+    public func deleteAsset(id: String) throws {
+        try dbPool.write { db in
+            guard let asset = try AssetRecord.fetchOne(db, key: id) else {
+                throw LibraryError.notFound(id: id)
+            }
+            _ = try asset.delete(db)
+        }
+    }
+
+    // MARK: Folder subtree
+
+    /// The ids of all assets filed anywhere within `folderId`'s subtree
+    /// (including assets filed directly in `folderId` itself).
+    public func assetIds(inFolderRecursive folderId: String) throws -> [String] {
+        try dbPool.read { db in
+            var folderIds = [folderId]
+            var frontier = [folderId]
+            while !frontier.isEmpty {
+                let children = try FolderRecord
+                    .filter(frontier.contains(Column("parentId")))
+                    .select(Column("id"), as: String.self)
+                    .fetchAll(db)
+                if children.isEmpty { break }
+                folderIds.append(contentsOf: children)
+                frontier = children
+            }
+            return try AssetRecord
+                .filter(folderIds.contains(Column("folderId")))
+                .select(Column("id"), as: String.self)
+                .fetchAll(db)
+        }
+    }
+
+    // MARK: Files
+
+    /// Keyset-paginated files across a set of assets. Never uses OFFSET and
+    /// never loads all matching rows — pass the last row of the previous page
+    /// (via `FileAnchor(record:sort:)`) to fetch the next page.
+    public func filesPage(
+        assetIds: [String],
+        sort: FileSort,
+        limit: Int,
+        after anchor: FileAnchor?
+    ) throws -> [FileRecord] {
+        if assetIds.isEmpty { return [] }
+        return try dbPool.read { db in
+            var request = FileRecord.filter(assetIds.contains(Column("assetId")))
+            let column = sort.column
+            if let anchor {
+                let op = sort.ascending ? ">" : "<"
+                request = request.filter(
+                    sql: "(\(column) \(op) ? OR (\(column) = ? AND id \(op) ?))",
+                    arguments: [anchor.key, anchor.key, anchor.id]
+                )
+            }
+            let direction = sort.ascending ? "ASC" : "DESC"
+            request = request
+                .order(sql: "\(column) \(direction), id \(direction)")
+                .limit(limit)
+            return try request.fetchAll(db)
+        }
+    }
+
+    public func fileCountAndBytes(assetIds: [String]) throws -> (count: Int, bytes: Int64) {
+        if assetIds.isEmpty { return (0, 0) }
+        return try dbPool.read { db in
+            let request = FileRecord.filter(assetIds.contains(Column("assetId")))
+            let count = try request.fetchCount(db)
+            let bytes = try request.select(sum(Column("sizeBytes")), as: Int64?.self).fetchOne(db) ?? nil
+            return (count, bytes ?? 0)
+        }
+    }
+
+    /// Aggregate counts and totals over a selection of assets' files.
+    public func aggregate(assetIds: [String]) throws -> SelectionAggregate {
+        if assetIds.isEmpty { return .zero }
+        return try dbPool.read { db in try Self.fetchAggregate(db, assetIds: assetIds) }
+    }
+
+    /// A `ValueObservation` that tracks the same fetch as `aggregate(assetIds:)`.
+    public func observeAggregate(assetIds: [String]) -> ValueObservation<ValueReducers.Fetch<SelectionAggregate>> {
+        ValueObservation.tracking { db in
+            assetIds.isEmpty ? .zero : try Self.fetchAggregate(db, assetIds: assetIds)
+        }
+    }
+
+    private static func fetchAggregate(_ db: Database, assetIds: [String]) throws -> SelectionAggregate {
+        let base = FileRecord.filter(assetIds.contains(Column("assetId")))
+        let fileCount = try base.fetchCount(db)
+        let totalBytes = try base.select(sum(Column("sizeBytes")), as: Int64?.self).fetchOne(db) ?? nil
+        let hashedCount = try base.filter(Column("xxh64") != nil).fetchCount(db)
+
+        var countsByMediaKind: [MediaKind: Int] = [:]
+        let placeholders = assetIds.map { _ in "?" }.joined(separator: ",")
+        let groupRows = try Row.fetchAll(
+            db,
+            sql: "SELECT mediaKind, COUNT(*) AS n FROM file WHERE assetId IN (\(placeholders)) GROUP BY mediaKind",
+            arguments: StatementArguments(assetIds)
+        )
+        for row in groupRows {
+            let rawKind: String = row["mediaKind"]
+            if let kind = MediaKind(rawValue: rawKind) {
+                countsByMediaKind[kind] = row["n"]
+            }
+        }
+
+        let verifiedFileCount = try Int.fetchOne(
+            db,
+            sql: """
+            SELECT COUNT(DISTINCT file.id) FROM file
+            JOIN fileInstance ON fileInstance.fileId = file.id AND fileInstance.status = ?
+            WHERE file.assetId IN (\(placeholders))
+            """,
+            arguments: StatementArguments([FileInstanceStatus.verified.rawValue] + assetIds)
+        ) ?? 0
+
+        return SelectionAggregate(
+            fileCount: fileCount,
+            totalBytes: totalBytes ?? 0,
+            countsByMediaKind: countsByMediaKind,
+            hashedCount: hashedCount,
+            verifiedFileCount: verifiedFileCount
+        )
+    }
+
+    public func fileDetail(id: String) throws -> (file: FileRecord, instances: [FileInstanceRecord])? {
+        try dbPool.read { db in
+            guard let file = try FileRecord.fetchOne(db, key: id) else { return nil }
+            let instances = try FileInstanceRecord.filter(Column("fileId") == id).fetchAll(db)
+            return (file, instances)
+        }
+    }
+
+    // MARK: Copy jobs & tasks
+
+    public func activeJobs() throws -> [CopyJobRecord] {
+        try dbPool.read { db in try Self.fetchActiveJobs(db) }
+    }
+
+    /// A `ValueObservation` that tracks the same fetch as `activeJobs()`.
+    public func observeActiveJobs() -> ValueObservation<ValueReducers.Fetch<[CopyJobRecord]>> {
+        ValueObservation.tracking { db in try Self.fetchActiveJobs(db) }
+    }
+
+    private static func fetchActiveJobs(_ db: Database) throws -> [CopyJobRecord] {
+        try CopyJobRecord
+            .filter(activeJobStates.contains(Column("state")))
+            .order(Column("createdAt"))
+            .fetchAll(db)
+    }
+
+    public func jobHistory(limit: Int) throws -> [CopyJobRecord] {
+        try dbPool.read { db in
+            try CopyJobRecord
+                .filter(terminalJobStates.contains(Column("state")))
+                .order(Column("createdAt").desc)
+                .limit(limit)
+                .fetchAll(db)
+        }
+    }
+
+    /// Keyset-paginated tasks for a job, optionally filtered by state.
+    /// Pagination key is simply `id` (a UUID string) — the simplest cursor
+    /// that is still stable, since tasks have no other natural ordering.
+    public func tasksPage(
+        jobId: String,
+        state: TaskState?,
+        limit: Int,
+        after anchorId: String?
+    ) throws -> [CopyTaskRecord] {
+        try dbPool.read { db in
+            var request = CopyTaskRecord.filter(Column("jobId") == jobId)
+            if let state {
+                request = request.filter(Column("state") == state.rawValue)
+            }
+            if let anchorId {
+                request = request.filter(Column("id") > anchorId)
+            }
+            return try request.order(Column("id")).limit(limit).fetchAll(db)
+        }
+    }
+}

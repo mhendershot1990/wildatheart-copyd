@@ -1,0 +1,296 @@
+import Foundation
+import GRDB
+
+// MARK: - folder
+
+/// An organizational bin in the library's folder tree.
+public struct FolderRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "folder"
+
+    public var id: String
+    public var parentId: String?
+    public var name: String
+    public var sortOrder: Int
+
+    public init(id: String, parentId: String?, name: String, sortOrder: Int = 0) {
+        self.id = id
+        self.parentId = parentId
+        self.name = name
+        self.sortOrder = sortOrder
+    }
+}
+
+// MARK: - asset
+
+/// A registered camera card volume or arbitrary folder, and everything copied from it.
+public struct AssetRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "asset"
+
+    public var id: String
+    public var folderId: String
+    public var name: String
+    public var kind: AssetKind
+    public var originVolumeName: String?
+    public var originVolumeUUID: String?
+    public var originPath: String
+    public var registeredAt: Date
+    public var registrationMode: RegistrationMode
+    public var totalBytes: Int64
+    public var fileCount: Int
+    public var notes: String?
+
+    public init(
+        id: String,
+        folderId: String,
+        name: String,
+        kind: AssetKind,
+        originVolumeName: String? = nil,
+        originVolumeUUID: String? = nil,
+        originPath: String,
+        registeredAt: Date,
+        registrationMode: RegistrationMode,
+        totalBytes: Int64 = 0,
+        fileCount: Int = 0,
+        notes: String? = nil
+    ) {
+        self.id = id
+        self.folderId = folderId
+        self.name = name
+        self.kind = kind
+        self.originVolumeName = originVolumeName
+        self.originVolumeUUID = originVolumeUUID
+        self.originPath = originPath
+        self.registeredAt = registeredAt
+        self.registrationMode = registrationMode
+        self.totalBytes = totalBytes
+        self.fileCount = fileCount
+        self.notes = notes
+    }
+}
+
+// MARK: - file
+
+/// A single file belonging to exactly one asset.
+public struct FileRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "file"
+
+    public var id: String
+    public var assetId: String
+    public var relativePath: String
+    public var fileName: String
+    public var ext: String
+    public var sizeBytes: Int64
+    public var modDate: Date?
+    public var mediaKind: MediaKind
+    public var xxh64: String?
+    public var hashedAt: Date?
+    public var thumbState: ThumbState
+    public var durationSec: Double?
+    public var codec: String?
+    public var resolution: String?
+    public var timecode: String?
+
+    public init(
+        id: String,
+        assetId: String,
+        relativePath: String,
+        fileName: String,
+        ext: String,
+        sizeBytes: Int64,
+        modDate: Date? = nil,
+        mediaKind: MediaKind,
+        xxh64: String? = nil,
+        hashedAt: Date? = nil,
+        thumbState: ThumbState = .none,
+        durationSec: Double? = nil,
+        codec: String? = nil,
+        resolution: String? = nil,
+        timecode: String? = nil
+    ) {
+        self.id = id
+        self.assetId = assetId
+        self.relativePath = relativePath
+        self.fileName = fileName
+        self.ext = ext
+        self.sizeBytes = sizeBytes
+        self.modDate = modDate
+        self.mediaKind = mediaKind
+        self.xxh64 = xxh64
+        self.hashedAt = hashedAt
+        self.thumbState = thumbState
+        self.durationSec = durationSec
+        self.codec = codec
+        self.resolution = resolution
+        self.timecode = timecode
+    }
+}
+
+// MARK: - fileInstance
+
+/// A verified (or in-progress) copy of a file at one destination.
+public struct FileInstanceRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "fileInstance"
+
+    public var id: String
+    public var fileId: String
+    public var rootPath: String
+    public var absolutePath: String
+    public var xxh64: String
+    public var verifiedAt: Date?
+    public var status: FileInstanceStatus
+
+    public init(
+        id: String,
+        fileId: String,
+        rootPath: String,
+        absolutePath: String,
+        xxh64: String,
+        verifiedAt: Date? = nil,
+        status: FileInstanceStatus
+    ) {
+        self.id = id
+        self.fileId = fileId
+        self.rootPath = rootPath
+        self.absolutePath = absolutePath
+        self.xxh64 = xxh64
+        self.verifiedAt = verifiedAt
+        self.status = status
+    }
+}
+
+// MARK: - copyJob
+
+/// A single offload/index job (a source scanned into zero or more destinations).
+public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "copyJob"
+
+    public var id: String
+    public var createdAt: Date
+    public var label: String
+    public var state: JobState
+    public var mode: JobMode
+    public var sourcePath: String
+    public var sourceVolumeUUID: String?
+    public var assetId: String?
+    public var bytesTotal: Int64
+    public var bytesDone: Int64
+    public var filesTotal: Int
+    public var filesDone: Int
+    public var startedAt: Date?
+    public var finishedAt: Date?
+    public var errorSummary: String?
+
+    public init(
+        id: String,
+        createdAt: Date,
+        label: String,
+        state: JobState,
+        mode: JobMode,
+        sourcePath: String,
+        sourceVolumeUUID: String? = nil,
+        assetId: String? = nil,
+        bytesTotal: Int64 = 0,
+        bytesDone: Int64 = 0,
+        filesTotal: Int = 0,
+        filesDone: Int = 0,
+        startedAt: Date? = nil,
+        finishedAt: Date? = nil,
+        errorSummary: String? = nil
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.label = label
+        self.state = state
+        self.mode = mode
+        self.sourcePath = sourcePath
+        self.sourceVolumeUUID = sourceVolumeUUID
+        self.assetId = assetId
+        self.bytesTotal = bytesTotal
+        self.bytesDone = bytesDone
+        self.filesTotal = filesTotal
+        self.filesDone = filesDone
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.errorSummary = errorSummary
+    }
+}
+
+// MARK: - copyDestination
+
+/// One destination root for a copy job.
+public struct CopyDestinationRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "copyDestination"
+
+    public var id: String
+    public var jobId: String
+    public var rootPath: String
+    public var volumeUUID: String?
+
+    public init(id: String, jobId: String, rootPath: String, volumeUUID: String? = nil) {
+        self.id = id
+        self.jobId = jobId
+        self.rootPath = rootPath
+        self.volumeUUID = volumeUUID
+    }
+}
+
+// MARK: - copyTask
+
+/// One per-file unit of work within a copy job; the resume checkpoint.
+public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "copyTask"
+
+    public var id: String
+    public var jobId: String
+    public var fileId: String?
+    public var sourcePath: String
+    public var relativePath: String
+    public var sizeBytes: Int64
+    public var state: TaskState
+    public var sourceXXH64: String?
+    public var attempt: Int
+    public var errorMessage: String?
+
+    public init(
+        id: String,
+        jobId: String,
+        fileId: String? = nil,
+        sourcePath: String,
+        relativePath: String,
+        sizeBytes: Int64,
+        state: TaskState,
+        sourceXXH64: String? = nil,
+        attempt: Int = 0,
+        errorMessage: String? = nil
+    ) {
+        self.id = id
+        self.jobId = jobId
+        self.fileId = fileId
+        self.sourcePath = sourcePath
+        self.relativePath = relativePath
+        self.sizeBytes = sizeBytes
+        self.state = state
+        self.sourceXXH64 = sourceXXH64
+        self.attempt = attempt
+        self.errorMessage = errorMessage
+    }
+}
+
+// MARK: - copyTaskDestination
+
+/// Per-destination outcome of a single copy task. Composite primary key (taskId, destinationId).
+public struct CopyTaskDestinationRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "copyTaskDestination"
+
+    public var taskId: String
+    public var destinationId: String
+    public var state: TaskDestinationState
+    public var destXXH64: String?
+
+    public init(taskId: String, destinationId: String, state: TaskDestinationState, destXXH64: String? = nil) {
+        self.taskId = taskId
+        self.destinationId = destinationId
+        self.state = state
+        self.destXXH64 = destXXH64
+    }
+}
