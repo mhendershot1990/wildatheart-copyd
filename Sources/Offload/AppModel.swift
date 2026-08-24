@@ -55,6 +55,23 @@ final class AppModel {
     /// Owned the same way as `engine`/`thumbnailService`.
     private(set) var volumeMonitor: VolumeMonitor?
 
+    /// V2-M7: watches for jobs finishing (eject-when-done + completed/failed
+    /// notifications) while this library is open. Owned the same way as
+    /// `engine`/`thumbnailService`/`volumeMonitor`.
+    private(set) var jobTransitionWatcher: JobTransitionWatcher?
+
+    /// V2-M7: the one `JobNotifier` this process posts every notification
+    /// through — decided once, up front, since whether a real
+    /// `UNUserNotificationCenter` is safe to use never changes mid-process.
+    private let notifier: JobNotifier = JobNotifierFactory.make()
+
+    /// V2-M7 §2: set by the card-insert offer's "Offload…" action right
+    /// before opening `showNewOffloadSheet`, so the sheet can pre-select
+    /// this source instead of starting blank. `NewOffloadSheet` reads and
+    /// immediately clears this on appear, so it never lingers for the next,
+    /// ordinary "Offload…" open.
+    var prefilledOffloadSource: URL?
+
     var libraryName: String { bundle?.name ?? "No Library" }
 
     // MARK: Crash-recovery prompt
@@ -153,6 +170,8 @@ final class AppModel {
         engine = nil
         thumbnailService = nil
         volumeMonitor = nil
+        jobTransitionWatcher?.stop()
+        jobTransitionWatcher = nil
         interruptedJobIds = []
         resetSelection()
     }
@@ -170,7 +189,13 @@ final class AppModel {
         let thumbnailService = ThumbnailService(dbPool: bundle.dbPool, thumbnailsURL: bundle.thumbnailsURL)
         self.thumbnailService = thumbnailService
         Task { await thumbnailService.start() }
-        self.volumeMonitor = VolumeMonitor(queries: queries, engine: engine)
+        self.volumeMonitor = VolumeMonitor(queries: queries, engine: engine, notifier: notifier)
+        let jobTransitionWatcher = JobTransitionWatcher(
+            queries: queries, notifier: notifier,
+            onEjectFailure: { [weak self] message in self?.presentedError = PresentableError(message: message) }
+        )
+        jobTransitionWatcher.start(dbPool: bundle.dbPool)
+        self.jobTransitionWatcher = jobTransitionWatcher
         resetSelection()
         addToRecents(bundle.bundleURL.path)
 

@@ -58,6 +58,42 @@ struct ShellView: View {
                 Text("Volume \"\(prompt.volumeName)\" reconnected. Resume \"\(prompt.jobLabel)\"?")
             }
         }
+        .alert(
+            "Camera Card Detected",
+            isPresented: cardOfferPresented
+        ) {
+            Button("Offload…") { presentCardOffloadSheet() }
+            Button("Ignore", role: .cancel) { model.volumeMonitor?.dismissCardOffer(ignore: true) }
+        } message: {
+            if let offer = model.volumeMonitor?.cardOffer {
+                Text(
+                    "Camera card detected: \(offer.volumeName) (\(Self.vendorLabel(offer.vendor)), " +
+                    "Reel \(offer.reelName ?? "unknown")). Offload now?"
+                )
+            }
+        }
+    }
+
+    /// V2-M7 §2: pre-fills `NewOffloadSheet`'s source with the just-detected
+    /// card before presenting it — `dismissCardOffer(ignore: false)` clears
+    /// the offer without recording it as ignored, since the user is taking
+    /// the action the offer was for, not dismissing it.
+    private func presentCardOffloadSheet() {
+        guard let offer = model.volumeMonitor?.cardOffer else { return }
+        model.prefilledOffloadSource = offer.volumeURL
+        model.volumeMonitor?.dismissCardOffer(ignore: false)
+        model.showNewOffloadSheet = true
+    }
+
+    private static func vendorLabel(_ vendor: CameraVendor?) -> String {
+        switch vendor {
+        case .red: return "RED"
+        case .arri: return "ARRI"
+        case .sony: return "Sony"
+        case .blackmagic: return "Blackmagic"
+        case .dji: return "DJI"
+        case nil: return "Unknown"
+        }
     }
 
     private var interruptedPromptPresented: Binding<Bool> {
@@ -78,6 +114,17 @@ struct ShellView: View {
         Binding(
             get: { model.volumeMonitor?.reconnectPrompt != nil },
             set: { isPresented in if !isPresented { model.volumeMonitor?.dismissReconnectPrompt() } }
+        )
+    }
+
+    private var cardOfferPresented: Binding<Bool> {
+        Binding(
+            get: { model.volumeMonitor?.cardOffer != nil },
+            // A dismissal that isn't via the explicit "Ignore" button (e.g.
+            // clicking away) is treated the same as "Later" elsewhere in this
+            // view — it does NOT record the card as ignored, so re-mounting
+            // the same card still re-offers it.
+            set: { isPresented in if !isPresented { model.volumeMonitor?.dismissCardOffer(ignore: false) } }
         )
     }
 

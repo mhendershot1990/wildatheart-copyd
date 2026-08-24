@@ -627,6 +627,24 @@ public actor CopyEngine {
         return "path:\(path)"
     }
 
+    // MARK: - V2-M7: queue priority
+
+    /// Moves `jobId` one position up or down within the SCHEDULED queue
+    /// array only — a job that's currently running (or terminal, or not in
+    /// the queue at all) is untouched. A no-op if `jobId` isn't currently
+    /// waiting in `queue`, or if the move would go past either end.
+    public func moveScheduledJob(jobId: String, direction: MoveDirection) async {
+        guard let index = queue.firstIndex(of: jobId) else { return }
+        switch direction {
+        case .up:
+            guard index > 0 else { return }
+            queue.swapAt(index, index - 1)
+        case .down:
+            guard index < queue.count - 1 else { return }
+            queue.swapAt(index, index + 1)
+        }
+    }
+
     // MARK: - Pause / resume / cancel
 
     /// Cooperative pause: sets the job's stop flag so its in-flight file task(s) stop
@@ -872,6 +890,16 @@ public actor CopyEngine {
         while isDriving || !runningJobIds.isEmpty || !queue.isEmpty {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
+    }
+
+    /// Test/UI helper (V2-M7): a snapshot of the scheduled queue's current
+    /// order — ids waiting for their turn, excluding anything already
+    /// running. Added alongside `moveScheduledJob` so its engine-level test
+    /// can assert on order directly (rather than only inferring it from
+    /// completion order/timestamps); noted per the milestone's "add a
+    /// test-only accessor if needed" allowance.
+    public func scheduledQueueOrder() -> [String] {
+        queue
     }
 
     // MARK: - Running a job

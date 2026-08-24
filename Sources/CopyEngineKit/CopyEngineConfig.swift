@@ -95,6 +95,13 @@ public struct CopyEngineConfig: Sendable {
     }
 }
 
+/// V2-M7: the direction `CopyEngine.moveScheduledJob` moves a job within the
+/// scheduled queue.
+public enum MoveDirection: Sendable {
+    case up
+    case down
+}
+
 /// Errors thrown by `CopyEngine` itself (as opposed to per-file/per-task failures,
 /// which are recorded in the database rather than thrown).
 public enum CopyEngineError: Error, Sendable, Equatable {

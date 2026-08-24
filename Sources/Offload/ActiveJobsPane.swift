@@ -109,6 +109,23 @@ private struct ActiveJobRow: View {
                     Button("Cancel") { viewModel.cancel(job.id, engine: engine) }
                         .disabled(isBusy)
                 }
+                // V2-M7 §5: queue priority — only meaningful for a job still
+                // sitting in the scheduled queue (never a running one, which
+                // `moveScheduledJob` leaves untouched regardless).
+                if job.state == .scheduled {
+                    Button {
+                        Task { await engine.moveScheduledJob(jobId: job.id, direction: .up) }
+                    } label: {
+                        Image(systemName: "arrow.up")
+                    }
+                    .help("Move up in queue")
+                    Button {
+                        Task { await engine.moveScheduledJob(jobId: job.id, direction: .down) }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                    }
+                    .help("Move down in queue")
+                }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)

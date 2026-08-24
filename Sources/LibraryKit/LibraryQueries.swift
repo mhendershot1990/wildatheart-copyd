@@ -604,4 +604,39 @@ public struct LibraryQueries: Sendable {
             return result
         }
     }
+
+    // MARK: V2-M7 — card-insert offer
+
+    /// Whether any registered `asset` came from a source volume whose UUID
+    /// is `originVolumeUUID` — used by `VolumeMonitor`'s camera-card-insert
+    /// offer to avoid re-prompting for a card that's already been
+    /// offloaded/indexed into this library. Volume-UUID-keyed (rather than a
+    /// bare path comparison) so it still recognizes the card correctly even
+    /// if it's since been remounted at a different path.
+    public func assetExists(originVolumeUUID: String) throws -> Bool {
+        try dbPool.read { db in
+            try AssetRecord.filter(Column("originVolumeUUID") == originVolumeUUID).fetchCount(db) > 0
+        }
+    }
+
+    // MARK: V2-M7 — offload presets
+
+    /// Every saved preset, alphabetical by name — the simplest stable order
+    /// for a picker with no other natural ordering.
+    public func presets() throws -> [PresetRecord] {
+        try dbPool.read { db in try PresetRecord.order(Column("name")).fetchAll(db) }
+    }
+
+    /// Inserts a new preset. `name` is UNIQUE at the schema level, so saving
+    /// a second preset under an already-used name throws (a `DatabaseError`)
+    /// rather than silently overwriting the existing one — simplest correct
+    /// choice, per the milestone: the UI surfaces that as an ordinary error
+    /// rather than this layer deciding to upsert-by-name on its behalf.
+    public func savePreset(_ preset: PresetRecord) throws {
+        try dbPool.write { db in try preset.insert(db) }
+    }
+
+    public func deletePreset(id: String) throws {
+        try dbPool.write { db in _ = try PresetRecord.deleteOne(db, key: id) }
+    }
 }

@@ -949,4 +949,146 @@ final class LibraryKitTests: XCTestCase {
             )
         })
     }
+
+    // MARK: V2-M7 — v5 -> v6 migration (preset table)
+
+    /// A populated "v5" database (every table up through `V2-M5`'s
+    /// `copyDestination` rebuild, with real rows in it) must migrate to "v6"
+    /// cleanly: every pre-existing row survives untouched, and the new
+    /// `preset` table exists and is immediately usable.
+    func testV5ToV6MigrationAddsPresetTableWithoutTouchingExistingRows() throws {
+        let url = makeBundleURL()
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let dbURL = url.appendingPathComponent("library.sqlite", isDirectory: false)
+        let dbPool = try DatabasePool(path: dbURL.path)
+
+        try Migrations.makeMigrator().migrate(dbPool, upTo: "v5")
+
+        let rootFolderId = "root"
+        let assetId = UUID().uuidString
+        let jobId = UUID().uuidString
+        try dbPool.write { db in
+            try FolderRecord(id: rootFolderId, parentId: nil, name: "Library", sortOrder: 0).insert(db)
+            try AssetRecord(
+                id: assetId, folderId: rootFolderId, name: "Card1", kind: .folder,
+                originPath: "/Volumes/Card1", registeredAt: Date(), registrationMode: .indexed
+            ).insert(db)
+            try CopyJobRecord(
+                id: jobId, createdAt: Date(), label: "Pre-v6 job", state: .completed,
+                mode: .offload, sourcePath: "/Volumes/Card1", assetId: assetId
+            ).insert(db)
+        }
+
+        // Sanity: still really on "v5" — the `preset` table doesn't exist yet.
+        XCTAssertThrowsError(try dbPool.read { db in try Row.fetchAll(db, sql: "SELECT * FROM preset") })
+
+        // Migrate the rest of the way (through "v6").
+        try Migrations.makeMigrator().migrate(dbPool)
+
+        // Pre-existing rows are untouched.
+        let migratedJob = try dbPool.read { db in try CopyJobRecord.fetchOne(db, key: jobId) }
+        XCTAssertEqual(migratedJob?.label, "Pre-v6 job")
+        XCTAssertEqual(migratedJob?.state, .completed)
+        let migratedAsset = try dbPool.read { db in try AssetRecord.fetchOne(db, key: assetId) }
+        XCTAssertEqual(migratedAsset?.name, "Card1")
+
+        // The new `preset` table exists, defaults correctly, and enforces
+        // its own CHECK/UNIQUE constraints.
+        try dbPool.write { db in
+            try PresetRecord(
+                id: UUID().uuidString, name: "My Preset", destinationsJSON: "[]", createdAt: Date()
+            ).insert(db)
+        }
+        let presetCount = try dbPool.read { db in try PresetRecord.fetchCount(db) }
+        XCTAssertEqual(presetCount, 1)
+        let preset = try dbPool.read { db in try PresetRecord.fetchOne(db, key: ["name": "My Preset"]) }
+        XCTAssertEqual(preset?.hashAlgosCSV, "xxh64", "hashAlgosCSV must default to xxh64")
+        XCTAssertEqual(preset?.verifyMode, .standard, "verifyMode must default to standard")
+        XCTAssertEqual(preset?.labelTemplate, "")
+        XCTAssertEqual(preset?.subfolderTemplate, "")
+
+        XCTAssertThrowsError(try dbPool.write { db in
+            try db.execute(
+                sql: "INSERT INTO preset (id, name, destinationsJSON, createdAt) VALUES (?, ?, ?, ?)",
+                arguments: [UUID().uuidString, "My Preset", "[]", Date()]
+            )
+        }, "the `name` column's UNIQUE constraint must be enforced")
+
+        XCTAssertThrowsError(try dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO preset (id, name, destinationsJSON, verifyMode, createdAt)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                arguments: [UUID().uuidString, "Bad Preset", "[]", "bogus", Date()]
+            )
+        }, "the `verifyMode` CHECK must be enforced")
+    }
+
+    // MARK: V2-M7 — preset CRUD
+
+    private func makePreset(
+        id: String = UUID().uuidString,
+        name: String,
+        destinationsJSON: String = "[\"/Volumes/DestA\"]",
+        labelTemplate: String = "{reel} {date}",
+        subfolderTemplate: String = "{reel}",
+        hashAlgosCSV: String = "xxh64,md5",
+        verifyMode: VerifyMode = .standard
+    ) -> PresetRecord {
+        PresetRecord(
+            id: id, name: name, destinationsJSON: destinationsJSON, labelTemplate: labelTemplate,
+            subfolderTemplate: subfolderTemplate, hashAlgosCSV: hashAlgosCSV, verifyMode: verifyMode,
+            createdAt: Date()
+        )
+    }
+
+    func testSavePresetFetchAndDelete() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        XCTAssertTrue(try queries.presets().isEmpty)
+
+        let presetA = makePreset(name: "Bravo")
+        let presetB = makePreset(name: "Alpha")
+        try queries.savePreset(presetA)
+        try queries.savePreset(presetB)
+
+        // Alphabetical by name, per `presets()`'s documented order.
+        let fetched = try queries.presets()
+        XCTAssertEqual(fetched.map(\.name), ["Alpha", "Bravo"])
+        XCTAssertEqual(fetched.first?.destinationsJSON, "[\"/Volumes/DestA\"]")
+        XCTAssertEqual(fetched.first?.hashAlgosCSV, "xxh64,md5")
+
+        try queries.deletePreset(id: presetA.id)
+        XCTAssertEqual(try queries.presets().map(\.name), ["Alpha"])
+    }
+
+    /// `name` is UNIQUE — saving a second preset under an already-used name
+    /// must throw rather than silently overwrite the first.
+    func testSavePresetRejectsDuplicateName() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        try queries.savePreset(makePreset(name: "Same Name"))
+        XCTAssertThrowsError(try queries.savePreset(makePreset(name: "Same Name")))
+        XCTAssertEqual(try queries.presets().count, 1)
+    }
+
+    // MARK: V2-M7 — assetExists(originVolumeUUID:)
+
+    func testAssetExistsOriginVolumeUUID() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        XCTAssertFalse(try queries.assetExists(originVolumeUUID: "UUID-1"))
+
+        var asset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Card")
+        asset.originVolumeUUID = "UUID-1"
+        try insert(asset, in: bundle.dbPool)
+
+        XCTAssertTrue(try queries.assetExists(originVolumeUUID: "UUID-1"))
+        XCTAssertFalse(try queries.assetExists(originVolumeUUID: "UUID-2"), "a different volume UUID must not match")
+    }
 }

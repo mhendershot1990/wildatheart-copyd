@@ -1,4 +1,7 @@
 import AppKit
+import AVFoundation
+import AVKit
+import CopyEngineKit
 import LibraryKit
 import SwiftUI
 
@@ -99,14 +102,19 @@ private struct SingleFileDetail: View {
 
     @Environment(AppModel.self) private var model
     @State private var detail: (file: FileRecord, instances: [FileInstanceRecord])?
+    /// V2-M7 §6: non-nil only while a playable video's inline preview is
+    /// active — replaces the static thumbnail above the metadata form.
+    @State private var player: AVPlayer?
+    /// Set once playability has actually been checked (async), so the
+    /// "Preview not supported" caption only ever shows after that check
+    /// completes — never while it's still pending.
+    @State private var checkedPlayability = false
 
     var body: some View {
         ScrollView {
             if let detail {
                 VStack(alignment: .leading, spacing: 16) {
-                    thumbnailOrIcon(for: detail.file)
-                        .frame(width: 200, height: 140)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.25)))
+                    previewArea(for: detail.file)
 
                     Form {
                         LabeledContent("Name", value: detail.file.fileName)
@@ -167,11 +175,69 @@ private struct SingleFileDetail: View {
                     .padding()
             }
         }
-        .task(id: fileId) { load() }
+        .task(id: fileId) { await load() }
+        .onDisappear { teardownPlayer() }
     }
 
-    private func load() {
-        detail = (try? model.queries?.fileDetail(id: fileId)) ?? nil
+    private func load() async {
+        teardownPlayer()
+        checkedPlayability = false
+
+        let loaded = (try? model.queries?.fileDetail(id: fileId)) ?? nil
+        detail = loaded
+        guard let loaded, loaded.file.mediaKind == .video else {
+            // Non-video selections (including image-sequence CLIP frames,
+            // which never reach `SingleFileDetail` with a nil player set —
+            // this pane only ever shows a thumbnail for them, unchanged from
+            // before this milestone) never attempt a playability check.
+            checkedPlayability = true
+            return
+        }
+
+        guard let assetRecord = (try? model.queries?.asset(id: loaded.file.assetId)) ?? nil else {
+            checkedPlayability = true
+            return
+        }
+        guard let url = PlaybackURLResolver.resolve(
+            instances: loaded.instances, originPath: assetRecord.originPath, relativePath: loaded.file.relativePath,
+            fileExists: { FileManager.default.fileExists(atPath: $0) }
+        ) else {
+            checkedPlayability = true
+            return
+        }
+
+        let playbackAsset = AVURLAsset(url: url)
+        let playable = (try? await playbackAsset.load(.isPlayable)) ?? false
+        guard !Task.isCancelled else { return }
+        checkedPlayability = true
+        if playable {
+            player = AVPlayer(url: url)
+        }
+    }
+
+    private func teardownPlayer() {
+        player?.pause()
+        player = nil
+    }
+
+    @ViewBuilder
+    private func previewArea(for file: FileRecord) -> some View {
+        if let player {
+            VideoPlayer(player: player)
+                .frame(width: 280, height: 280 * 9 / 16)
+                .background(RoundedRectangle(cornerRadius: 8).fill(.black.opacity(0.05)))
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                thumbnailOrIcon(for: file)
+                    .frame(width: 200, height: 140)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.25)))
+                if file.mediaKind == .video, checkedPlayability {
+                    Text("Preview not supported (RAW/unsupported codec)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 
     @ViewBuilder

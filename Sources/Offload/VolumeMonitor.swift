@@ -25,6 +25,11 @@ import Observation
 final class VolumeMonitor {
     private let queries: LibraryQueries
     private let engine: CopyEngine
+    /// V2-M7 §3: posts the "job suspended (volume loss)" notification —
+    /// this is the exact moment that transition happens, so it's the
+    /// simplest, most precise place to fire it (see `JobTransitionWatcher`'s
+    /// doc for why the completed/failed notifications instead live there).
+    private let notifier: JobNotifier
 
     // `nonisolated(unsafe)`: `deinit` is always `nonisolated`, even on a
     // `@MainActor` class, so these can't be plain main-actor-isolated stored
@@ -49,12 +54,30 @@ final class VolumeMonitor {
         let volumeName: String
     }
 
+    /// V2-M7 §2: drives the "Camera card detected: <name>. Offload now?"
+    /// offer alert.
+    struct CardOffer: Identifiable {
+        let id = UUID()
+        let volumeURL: URL
+        let volumeName: String
+        let vendor: CameraVendor?
+        let reelName: String?
+    }
+
     var suspendedNotice: SuspendedNotice?
     var reconnectPrompt: ReconnectPrompt?
+    var cardOffer: CardOffer?
 
-    init(queries: LibraryQueries, engine: CopyEngine) {
+    /// Per-session "don't ask again for this card" set, keyed by volume
+    /// UUID — cleared on relaunch (this is a plain in-memory set, never
+    /// persisted), per the milestone's "until relaunch/remount of a
+    /// different card" rule.
+    private var ignoredCardVolumeUUIDs: Set<String> = []
+
+    init(queries: LibraryQueries, engine: CopyEngine, notifier: JobNotifier) {
         self.queries = queries
         self.engine = engine
+        self.notifier = notifier
 
         let center = NSWorkspace.shared.notificationCenter
         unmountObserver = center.addObserver(
@@ -95,27 +118,70 @@ final class VolumeMonitor {
             Task {
                 await self.engine.suspendForVolumeLoss(jobId: jobId)
                 self.suspendedNotice = SuspendedNotice(jobLabel: jobLabel, volumeName: volumeName)
+                if AppSettings.shared.notifyOnSuspended {
+                    self.notifier.post(
+                        title: "Offload Suspended", body: "\"\(jobLabel)\" was suspended — volume \"\(volumeName)\" was removed."
+                    )
+                }
             }
         }
     }
 
-    // MARK: - Mount -> offer resume
+    // MARK: - Mount -> offer resume / card-insert offer
 
     private func handleMount(_ note: Notification) {
         guard let volumeURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
         let volumePath = Self.standardized(volumeURL.path)
         let volumeUUID = Self.volumeUUID(for: volumeURL)
-        guard let activeJobs = try? queries.activeJobs() else { return }
 
         // One prompt at a time is sufficient for v1 — if several suspended jobs
         // match, the rest are still reachable (and resumable) from the Transfer
         // view's active-jobs list.
-        guard let match = activeJobs.first(where: {
-            $0.state == .suspended && isJob($0, under: volumePath, volumeUUID: volumeUUID)
-        }) else {
+        if let activeJobs = try? queries.activeJobs(),
+           let match = activeJobs.first(where: {
+               $0.state == .suspended && isJob($0, under: volumePath, volumeUUID: volumeUUID)
+           }) {
+            reconnectPrompt = ReconnectPrompt(jobId: match.id, jobLabel: match.label, volumeName: volumeURL.lastPathComponent)
             return
         }
-        reconnectPrompt = ReconnectPrompt(jobId: match.id, jobLabel: match.label, volumeName: volumeURL.lastPathComponent)
+
+        // Not a job's own volume reconnecting — check whether it's a fresh
+        // camera card worth offering to offload instead (V2-M7 §2).
+        checkForCameraCard(volumeURL: volumeURL, volumeUUID: volumeUUID)
+    }
+
+    /// `CardDetector.detect(root:)` is a bounded shallow scan (at most a
+    /// handful of directory levels — see its own doc), but it's still real
+    /// filesystem I/O on a device that just mounted, so it runs off-main via
+    /// `Task.detached` rather than blocking the mount-notification handler.
+    private func checkForCameraCard(volumeURL: URL, volumeUUID: String?) {
+        if let volumeUUID, ignoredCardVolumeUUIDs.contains(volumeUUID) { return }
+        let queries = queries
+        Task.detached {
+            let detection = CardDetector.detect(root: volumeURL)
+            guard detection.isCameraCard else { return }
+            if let volumeUUID, (try? queries.assetExists(originVolumeUUID: volumeUUID)) == true {
+                return // already offloaded/indexed into this library — never re-prompt for it.
+            }
+            await MainActor.run {
+                self.cardOffer = CardOffer(
+                    volumeURL: volumeURL, volumeName: volumeURL.lastPathComponent,
+                    vendor: detection.vendor, reelName: detection.reelName
+                )
+            }
+        }
+    }
+
+    /// `ignore: true` records this card's volume UUID so it isn't offered
+    /// again this session (until relaunch, or a different card is
+    /// inserted); `ignore: false` (the "Offload…" action already presented
+    /// the sheet, or the alert was merely dismissed some other way) just
+    /// clears the current offer.
+    func dismissCardOffer(ignore: Bool) {
+        if ignore, let cardOffer, let uuid = Self.volumeUUID(for: cardOffer.volumeURL) {
+            ignoredCardVolumeUUIDs.insert(uuid)
+        }
+        cardOffer = nil
     }
 
     func resumePromptedJob() {

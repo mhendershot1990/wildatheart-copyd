@@ -3,6 +3,10 @@ import GRDB
 /// The library's schema migrations.
 enum Migrations {
     /// Builds a `DatabaseMigrator` with all registered migrations, in order.
+    /// Tests that need a database frozen at an earlier schema version call
+    /// `migrate(_:upTo:)` on the result — a plain GRDB `DatabaseMigrator`
+    /// API, already used by this file's own "vN-to-vN+1" migration tests —
+    /// rather than anything special-cased here.
     static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
 
@@ -346,6 +350,23 @@ enum Migrations {
                 """)
             try db.drop(table: CopyDestinationRecord.databaseTableName)
             try db.rename(table: "copyDestination_new", to: CopyDestinationRecord.databaseTableName)
+        }
+
+        // V2-M7: offload presets. One new table only — no existing table is
+        // touched, so this is a plain `create(table:)`, no rebuild needed.
+        // Never touches "v1"-"v5" above.
+        migrator.registerMigration("v6") { db in
+            try db.create(table: PresetRecord.databaseTableName) { t in
+                t.column("id", .text).primaryKey()
+                t.column("name", .text).notNull().unique()
+                t.column("destinationsJSON", .text).notNull()
+                t.column("labelTemplate", .text).notNull().defaults(to: "")
+                t.column("subfolderTemplate", .text).notNull().defaults(to: "")
+                t.column("hashAlgosCSV", .text).notNull().defaults(to: "xxh64")
+                t.column("verifyMode", .text).notNull().defaults(to: "standard")
+                    .check { ["standard", "paranoid"].contains($0) }
+                t.column("createdAt", .datetime).notNull()
+            }
         }
 
         return migrator

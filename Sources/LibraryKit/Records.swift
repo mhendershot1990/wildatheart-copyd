@@ -422,6 +422,58 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
     }
 }
 
+// MARK: - preset
+
+/// V2-M7: a named, reusable offload configuration — destinations, an
+/// optional `{token}` label/subfolder template (`TemplateRenderer`, owned by
+/// `CopyEngineKit`), which extra hash algorithms to compute, and the verify
+/// mode. `NewOffloadSheet` applies one via its preset picker and can create
+/// new ones via "Save as Preset…".
+public struct PresetRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "preset"
+
+    public var id: String
+    public var name: String
+    /// JSON array of destination root path strings (`CopyEngineKit`/`Offload`
+    /// own the decode/encode; stored as opaque text here, same convention as
+    /// `copyJob.filterJSON`/`hashAlgos`).
+    public var destinationsJSON: String
+    /// A `TemplateRenderer` template (e.g. `"{reel} {date}"`) rendered into
+    /// the new job's label when this preset is applied. `""` (the default)
+    /// renders to `""` — the sheet's own label default still applies.
+    public var labelTemplate: String
+    /// A `TemplateRenderer` template rendered into a relative path appended
+    /// to every chosen destination root at job-creation time. `""` (the
+    /// default) means "no subfolder — copy straight into the destination
+    /// root", matching every job created before this milestone.
+    public var subfolderTemplate: String
+    /// CSV of `HashAlgorithm.rawValue`s, same convention/shape as
+    /// `copyJob.hashAlgos` (always includes `xxh64`).
+    public var hashAlgosCSV: String
+    public var verifyMode: VerifyMode
+    public var createdAt: Date
+
+    public init(
+        id: String,
+        name: String,
+        destinationsJSON: String,
+        labelTemplate: String = "",
+        subfolderTemplate: String = "",
+        hashAlgosCSV: String = "xxh64",
+        verifyMode: VerifyMode = .standard,
+        createdAt: Date
+    ) {
+        self.id = id
+        self.name = name
+        self.destinationsJSON = destinationsJSON
+        self.labelTemplate = labelTemplate
+        self.subfolderTemplate = subfolderTemplate
+        self.hashAlgosCSV = hashAlgosCSV
+        self.verifyMode = verifyMode
+        self.createdAt = createdAt
+    }
+}
+
 // MARK: - copyTaskDestination
 
 /// Per-destination outcome of a single copy task. Composite primary key (taskId, destinationId).

@@ -393,8 +393,9 @@ final class ReportingTests: XCTestCase {
         let bundle = try makeBundle()
         let migrator = Migrations.makeMigrator()
         let applied = try bundle.dbPool.read { db in try migrator.appliedIdentifiers(db) }
-        // Report generation is entirely read-only over the schema V2-M5 left
-        // behind — no "v6" migration was registered.
-        XCTAssertEqual(applied, ["v1", "v2", "v3", "v4", "v5"])
+        // Report generation (V2-M6) was entirely read-only over the schema
+        // V2-M5 left behind — no migration of its own. V2-M7 (offload
+        // presets) is the one that adds "v6", for an unrelated reason.
+        XCTAssertEqual(applied, ["v1", "v2", "v3", "v4", "v5", "v6"])
     }
 }

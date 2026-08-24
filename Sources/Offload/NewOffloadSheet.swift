@@ -50,6 +50,18 @@ struct NewOffloadSheet: View {
     @State private var excludeText = ""
     @State private var skipHidden = true
 
+    /// V2-M7 §1: only ever shown (and so only ever meaningful) when `source`
+    /// is itself a mounted volume's root — see `sourceIsVolumeRoot`.
+    @State private var ejectSourceWhenDone = false
+
+    /// V2-M7 §4: offload presets. `subfolderTemplate` is rendered (via
+    /// `TemplateRenderer`) into a relative path appended to every chosen
+    /// destination at submit time; `presets`/`selectedPresetId` back the
+    /// picker at the top of the sheet.
+    @State private var presets: [PresetRecord] = []
+    @State private var selectedPresetId: String?
+    @State private var subfolderTemplate = ""
+
     private let mountedVolumes = Self.loadMountedVolumes()
     private let settings = AppSettings.shared
 
@@ -58,6 +70,7 @@ struct NewOffloadSheet: View {
             Text("New Offload").font(.title2.weight(.semibold))
 
             Form {
+                presetSection
                 sourceSection
                 Picker("Mode", selection: $mode) {
                     Text("Copy to destinations (offload)").tag(JobMode.offload)
@@ -92,14 +105,28 @@ struct NewOffloadSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 520, height: 560)
+        .frame(width: 520, height: 640)
         .onAppear {
             loadFolderTree()
             seedDefaultsFromSettings()
+            loadPresets()
+            applyPrefilledSourceIfNeeded()
         }
         .onChange(of: source) {
             if let source { updateLabelIfDefault(newSource: source) }
         }
+    }
+
+    // MARK: V2-M7 §2 — card-insert offer prefill
+
+    /// If the card-insert offer's "Offload…" action set a source before
+    /// presenting this sheet, apply it once and clear it — see
+    /// `AppModel.prefilledOffloadSource`'s doc.
+    private func applyPrefilledSourceIfNeeded() {
+        guard let prefilled = model.prefilledOffloadSource else { return }
+        model.prefilledOffloadSource = nil
+        selectedVolume = nil
+        source = prefilled
     }
 
     /// V2-M5: pulls this sheet's per-job defaults from `AppSettings`, once,
@@ -116,6 +143,103 @@ struct NewOffloadSheet: View {
         guard source != nil else { return false }
         if mode == .offload, destinations.isEmpty { return false }
         return !label.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    // MARK: V2-M7 §4 — offload presets
+
+    private var presetSection: some View {
+        Section {
+            Picker("Preset", selection: $selectedPresetId) {
+                Text("None").tag(Optional<String>.none)
+                ForEach(presets, id: \.id) { preset in
+                    Text(preset.name).tag(Optional(preset.id))
+                }
+            }
+            .onChange(of: selectedPresetId) { applySelectedPreset() }
+
+            HStack {
+                Spacer()
+                Button("Save as Preset…") { presentSavePresetPrompt() }
+            }
+        }
+    }
+
+    private func loadPresets() {
+        presets = (try? model.queries?.presets()) ?? []
+    }
+
+    /// Applies the selected preset's destinations/hash-algos/verify-mode/
+    /// subfolder template, and renders its `labelTemplate` into `label` —
+    /// every one of these remains freely editable afterward, exactly like
+    /// every other field this sheet seeds from `AppSettings` on appear.
+    private func applySelectedPreset() {
+        guard let selectedPresetId, let preset = presets.first(where: { $0.id == selectedPresetId }) else { return }
+        destinations = Self.decodeDestinations(preset.destinationsJSON)
+        let presetAlgos = preset.hashAlgosCSV.split(separator: ",").compactMap { HashAlgorithm(rawValue: String($0)) }
+        extraHashAlgos = Set(presetAlgos).subtracting([.xxh64])
+        verifyMode = preset.verifyMode
+        subfolderTemplate = preset.subfolderTemplate
+        let renderedLabel = TemplateRenderer.render(preset.labelTemplate, values: templateValues)
+        label = renderedLabel
+        lastAutoLabel = renderedLabel
+    }
+
+    /// Captures the sheet's CURRENT state — the label field verbatim (so a
+    /// literal `{reel} {date}`-style template a user typed directly into it
+    /// is preserved for future re-rendering, while a plain label saves as a
+    /// plain label — simplest option, since this sheet has no separate
+    /// template-editing field beyond the label itself), the subfolder
+    /// template field, chosen destinations, hash algorithms, and verify
+    /// mode — as a new named preset.
+    private func presentSavePresetPrompt() {
+        let alert = NSAlert()
+        alert.messageText = "Save Preset"
+        alert.informativeText = "Enter a name for this preset."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = label
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return }
+        savePreset(named: name)
+    }
+
+    private func savePreset(named name: String) {
+        guard let queries = model.queries else { return }
+        let record = PresetRecord(
+            id: UUID().uuidString,
+            name: name,
+            destinationsJSON: Self.encodeDestinations(destinations),
+            labelTemplate: label,
+            subfolderTemplate: subfolderTemplate,
+            hashAlgosCSV: selectedHashAlgos.map(\.rawValue).joined(separator: ","),
+            verifyMode: verifyMode,
+            createdAt: Date()
+        )
+        do {
+            try queries.savePreset(record)
+            loadPresets()
+            selectedPresetId = record.id
+        } catch {
+            model.presentError(error)
+        }
+    }
+
+    private static func decodeDestinations(_ json: String) -> [URL] {
+        guard let data = json.data(using: .utf8),
+              let paths = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return paths.map { URL(fileURLWithPath: $0) }
+    }
+
+    private static func encodeDestinations(_ urls: [URL]) -> String {
+        let paths = urls.map(\.path)
+        guard let data = try? JSONEncoder().encode(paths), let json = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return json
     }
 
     // MARK: Source
@@ -145,7 +269,24 @@ struct NewOffloadSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            // V2-M7 §1: only offered when `source` is itself a mounted
+            // volume's root — a plain subfolder chosen via "Choose Folder…"
+            // has nothing sensible to eject.
+            if sourceIsVolumeRoot {
+                Toggle("Eject source when done", isOn: $ejectSourceWhenDone)
+            }
         }
+    }
+
+    /// Whether `source` is itself one of `mountedVolumes`' roots (as opposed
+    /// to a folder living somewhere on/under one) — the same comparison
+    /// `NewOffloadSheet`'s own volume picker already uses to enumerate
+    /// `mountedVolumes` in the first place.
+    private var sourceIsVolumeRoot: Bool {
+        guard let source else { return false }
+        let standardizedSource = source.standardizedFileURL.path
+        return mountedVolumes.contains { $0.standardizedFileURL.path == standardizedSource }
     }
 
     /// Simplest option for the "vendor glyph/name" badge text: a short emoji
@@ -186,7 +327,43 @@ struct NewOffloadSheet: View {
                 }
             }
             Button("Add Destination…") { addDestination() }
+
+            TextField("Subfolder template (optional, e.g. {reel}/{date})", text: $subfolderTemplate)
+            if !renderedSubfolder.isEmpty {
+                Text("→ …/\(renderedSubfolder)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
+    }
+
+    // MARK: V2-M7 §4 — subfolder template rendering
+
+    /// The values every `TemplateRenderer` call in this sheet renders
+    /// against — the current label text, the detected reel (if any), and
+    /// the chosen source's own name standing in for `{volume}`.
+    private var templateValues: TemplateRenderer.Values {
+        TemplateRenderer.Values(
+            date: Date(),
+            label: label.isEmpty ? nil : label,
+            reel: cardDetection?.reelName,
+            volume: source?.lastPathComponent
+        )
+    }
+
+    private var renderedSubfolder: String {
+        TemplateRenderer.render(subfolderTemplate, values: templateValues)
+    }
+
+    /// Every chosen destination with `renderedSubfolder` appended, if it
+    /// rendered to anything — the relative path this milestone's
+    /// `copyDestination.rootPath` becomes at job-creation time. `destinations`
+    /// unchanged when there's no subfolder template (matching every job
+    /// created before this milestone).
+    private func renderedDestinationURLs() -> [URL] {
+        let subfolder = renderedSubfolder
+        guard !subfolder.isEmpty else { return destinations }
+        return destinations.map { $0.appendingPathComponent(subfolder, isDirectory: true) }
     }
 
     // MARK: Hash algorithms / verify mode
@@ -344,7 +521,7 @@ struct NewOffloadSheet: View {
             do {
                 let jobId = try await engine.createJob(
                     source: source,
-                    destinations: mode == .offload ? destinations : [],
+                    destinations: mode == .offload ? renderedDestinationURLs() : [],
                     label: label,
                     targetFolderId: targetFolderId,
                     mode: mode,
@@ -352,7 +529,8 @@ struct NewOffloadSheet: View {
                     verifyMode: verifyMode,
                     maxRetries: maxRetries,
                     preserveAttributes: preserveAttributes,
-                    filter: parsedFilter
+                    filter: parsedFilter,
+                    ejectSourceWhenDone: ejectSourceWhenDone && sourceIsVolumeRoot
                 )
                 try await engine.start(jobId: jobId)
                 model.kickThumbnails()
