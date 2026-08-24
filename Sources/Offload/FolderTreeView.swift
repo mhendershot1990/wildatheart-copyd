@@ -1,3 +1,4 @@
+import CopyEngineKit
 import LibraryKit
 import SwiftUI
 
@@ -149,6 +150,8 @@ struct FolderTreeView: View {
                             Button(entry.displayName) { moveAsset(asset.id, toFolder: entry.id) }
                         }
                     }
+                    Divider()
+                    Button("Verify Copies…") { verifyCopies(asset) }
                 }
         }
     }
@@ -243,6 +246,30 @@ struct FolderTreeView: View {
             try model.queries?.renameAsset(id: renameAssetId, to: renameAssetText)
         } catch {
             model.presentError(error)
+        }
+    }
+
+    /// V2-M3: "Verify Copies…" — re-reads and re-hashes every existing copy
+    /// of `asset`'s files against the hashes recorded when they were
+    /// originally offloaded, without touching any media. Creates and starts
+    /// a `.verify` job (default `xxh64`-only, per the milestone's "defaults
+    /// hardcoded for now" note — a per-job algorithm picker for verify jobs
+    /// isn't specified, so this keeps it to the one algorithm every asset is
+    /// guaranteed to have a baseline for), then switches to the Transfer tab
+    /// so its progress is immediately visible.
+    private func verifyCopies(_ asset: AssetRecord) {
+        guard let engine = model.engine else { return }
+        Task {
+            do {
+                let jobId = try await engine.createVerifyJob(
+                    assetId: asset.id,
+                    label: "Verify \(asset.name)"
+                )
+                try await engine.start(jobId: jobId)
+                model.selectedTab = .transfer
+            } catch {
+                model.presentError(error)
+            }
         }
     }
 

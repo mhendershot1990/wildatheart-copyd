@@ -1,4 +1,5 @@
 import Foundation
+import LibraryKit
 
 /// One destination target the pipeline copies a file to.
 struct CopyDestinationTarget: Sendable {
@@ -12,13 +13,18 @@ struct DestinationCopyResult: Sendable {
     let rootPath: String
     let absolutePath: String
     let verified: Bool
-    let hash: String?
+    /// Every algorithm `copyAndVerify` was asked for, as re-read from this
+    /// destination file during its verify pass.
+    let hashes: [HashAlgorithm: String]
     let errorMessage: String?
 }
 
 /// Outcome of `CopyPipeline.copyAndVerify` for one file.
 struct FileCopyOutcome: Sendable {
-    let sourceHash: String
+    /// Every algorithm `copyAndVerify` was asked for, as computed while
+    /// reading the source during the copy pass. Always contains `.xxh64`
+    /// (callers are expected to always include it in `hashAlgorithms`).
+    let sourceHashes: [HashAlgorithm: String]
     let destinationResults: [DestinationCopyResult]
 
     /// Non-nil only when the whole task failed during the write phase (source
@@ -34,6 +40,20 @@ struct FileCopyOutcome: Sendable {
     /// deleted: the caller must treat the task as not-yet-started (reset to
     /// `pending`), never as failed.
     let stopped: Bool
+
+    /// V2-M3 `.paranoid` verify mode only: set when every destination already
+    /// verified against the first-pass source hashes, but a second, later
+    /// re-read of the SOURCE file no longer matches — e.g. `"source re-read
+    /// mismatch (sha256)"`, naming the first algorithm that disagreed. `nil`
+    /// in `.standard` mode (the source is never re-read) and whenever the
+    /// paranoid re-read matched. When set, the caller must treat the task as
+    /// failed even though `destinationResults` may show every destination
+    /// `verified`.
+    let paranoidMismatch: String?
+
+    /// Convenience: the always-present `.xxh64` digest from the source pass,
+    /// or `""` if `sourceHashes` is empty (a `writeFailure`/`stopped` outcome).
+    var sourceHash: String { sourceHashes[.xxh64] ?? "" }
 }
 
 enum CopyPipelineError: Error {
@@ -53,6 +73,8 @@ enum CopyPipeline {
         sourcePath: String,
         relativePath: String,
         destinations: [CopyDestinationTarget],
+        hashAlgorithms: [HashAlgorithm],
+        verifyMode: VerifyMode,
         config: CopyEngineConfig,
         onProgress: @escaping @Sendable (Int64) -> Void
     ) -> FileCopyOutcome {
@@ -61,10 +83,11 @@ enum CopyPipeline {
 
         guard let sourceHandle = FileHandle(forReadingAtPath: sourcePath) else {
             return FileCopyOutcome(
-                sourceHash: "",
+                sourceHashes: [:],
                 destinationResults: [],
                 writeFailure: "could not open source file at \(sourcePath)",
-                stopped: false
+                stopped: false,
+                paranoidMismatch: nil
             )
         }
         defer { try? sourceHandle.close() }
@@ -101,15 +124,16 @@ enum CopyPipeline {
                 for o in opened { try? o.handle.close() }
                 cleanupTemps()
                 return FileCopyOutcome(
-                    sourceHash: "",
+                    sourceHashes: [:],
                     destinationResults: [],
                     writeFailure: "could not open destination \(target.rootPath): \(error)",
-                    stopped: false
+                    stopped: false,
+                    paranoidMismatch: nil
                 )
             }
         }
 
-        let hasher = StreamingXXH64()
+        let hasher = MultiHasher(hashAlgorithms)
         var stoppedDuringCopy = false
         do {
             while true {
@@ -132,10 +156,11 @@ enum CopyPipeline {
             for o in opened { try? o.handle.close() }
             cleanupTemps()
             return FileCopyOutcome(
-                sourceHash: "",
+                sourceHashes: [:],
                 destinationResults: [],
                 writeFailure: "read/write error: \(error)",
-                stopped: false
+                stopped: false,
+                paranoidMismatch: nil
             )
         }
 
@@ -144,7 +169,9 @@ enum CopyPipeline {
             // and deleting them is the whole cleanup. The task goes back to `pending`.
             for o in opened { try? o.handle.close() }
             cleanupTemps()
-            return FileCopyOutcome(sourceHash: "", destinationResults: [], writeFailure: nil, stopped: true)
+            return FileCopyOutcome(
+                sourceHashes: [:], destinationResults: [], writeFailure: nil, stopped: true, paranoidMismatch: nil
+            )
         }
 
         // EOF: fsync + close every destination, then rename temps into place.
@@ -152,7 +179,7 @@ enum CopyPipeline {
             _ = fcntl(o.handle.fileDescriptor, F_FULLFSYNC)
             try? o.handle.close()
         }
-        let sourceHash = hasher.hexDigest
+        let sourceHashes = hasher.finalizeHex()
 
         for o in opened {
             try? fm.removeItem(at: o.finalURL)
@@ -161,10 +188,11 @@ enum CopyPipeline {
             } catch {
                 cleanupTemps()
                 return FileCopyOutcome(
-                    sourceHash: sourceHash,
+                    sourceHashes: sourceHashes,
                     destinationResults: [],
                     writeFailure: "rename failed for \(o.finalURL.path): \(error)",
-                    stopped: false
+                    stopped: false,
+                    paranoidMismatch: nil
                 )
             }
         }
@@ -184,7 +212,13 @@ enum CopyPipeline {
                 stoppedDuringVerify = true
                 break
             }
-            let outcome = verify(finalPath: o.finalURL.path, expectedHash: sourceHash, chunkSize: chunkSize, config: config)
+            let outcome = verify(
+                finalPath: o.finalURL.path,
+                expectedHashes: sourceHashes,
+                hashAlgorithms: hashAlgorithms,
+                chunkSize: chunkSize,
+                config: config
+            )
             if outcome.stopped {
                 stoppedDuringVerify = true
                 break
@@ -195,7 +229,7 @@ enum CopyPipeline {
                     rootPath: o.target.rootPath,
                     absolutePath: o.finalURL.path,
                     verified: outcome.verified,
-                    hash: outcome.hash,
+                    hashes: outcome.hashes,
                     errorMessage: outcome.errorMessage
                 )
             )
@@ -208,41 +242,114 @@ enum CopyPipeline {
             for o in opened {
                 try? fm.removeItem(at: o.finalURL)
             }
-            return FileCopyOutcome(sourceHash: sourceHash, destinationResults: [], writeFailure: nil, stopped: true)
+            return FileCopyOutcome(
+                sourceHashes: sourceHashes, destinationResults: [], writeFailure: nil, stopped: true, paranoidMismatch: nil
+            )
         }
 
-        return FileCopyOutcome(sourceHash: sourceHash, destinationResults: results, writeFailure: nil, stopped: false)
+        // V2-M3 paranoid mode: only once every destination has already verified
+        // (or there were none to verify — e.g. `.index` mode) — re-read the
+        // SOURCE file from disk and re-hash it, to catch the source having
+        // changed, or having been misread, between the original pass and now.
+        var paranoidMismatch: String?
+        if verifyMode == .paranoid {
+            if config.shouldStop() {
+                for o in opened { try? fm.removeItem(at: o.finalURL) }
+                return FileCopyOutcome(
+                    sourceHashes: sourceHashes, destinationResults: [], writeFailure: nil, stopped: true,
+                    paranoidMismatch: nil
+                )
+            }
+            config.preSourceReReadHook?(URL(fileURLWithPath: sourcePath))
+            switch rereadSource(path: sourcePath, hashAlgorithms: hashAlgorithms, chunkSize: chunkSize, config: config) {
+            case let .success(rereadHashes):
+                if let mismatchedAlgo = hashAlgorithms.first(where: { sourceHashes[$0] != rereadHashes[$0] }) {
+                    paranoidMismatch = "source re-read mismatch (\(mismatchedAlgo.rawValue))"
+                }
+            case let .failure(message):
+                paranoidMismatch = message
+            case .stopped:
+                for o in opened { try? fm.removeItem(at: o.finalURL) }
+                return FileCopyOutcome(
+                    sourceHashes: sourceHashes, destinationResults: [], writeFailure: nil, stopped: true,
+                    paranoidMismatch: nil
+                )
+            }
+        }
+
+        return FileCopyOutcome(
+            sourceHashes: sourceHashes,
+            destinationResults: results,
+            writeFailure: nil,
+            stopped: false,
+            paranoidMismatch: paranoidMismatch
+        )
+    }
+
+    private enum RereadResult {
+        case success([HashAlgorithm: String])
+        case failure(String)
+        case stopped
+    }
+
+    /// The second, later read of the source file that `.paranoid` verify mode
+    /// performs after every destination has already verified against the
+    /// first pass's hashes.
+    private static func rereadSource(
+        path: String,
+        hashAlgorithms: [HashAlgorithm],
+        chunkSize: Int,
+        config: CopyEngineConfig
+    ) -> RereadResult {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            return .failure("could not reopen source for paranoid re-read")
+        }
+        defer { try? handle.close() }
+
+        let hasher = MultiHasher(hashAlgorithms)
+        do {
+            while true {
+                if config.shouldStop() { return .stopped }
+                guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
+                hasher.update(chunk)
+                config.onChunk?()
+            }
+        } catch {
+            return .failure("read error during paranoid source re-read: \(error)")
+        }
+        return .success(hasher.finalizeHex())
     }
 
     private static func verify(
         finalPath: String,
-        expectedHash: String,
+        expectedHashes: [HashAlgorithm: String],
+        hashAlgorithms: [HashAlgorithm],
         chunkSize: Int,
         config: CopyEngineConfig
-    ) -> (verified: Bool, hash: String?, errorMessage: String?, stopped: Bool) {
+    ) -> (verified: Bool, hashes: [HashAlgorithm: String], errorMessage: String?, stopped: Bool) {
         guard let handle = FileHandle(forReadingAtPath: finalPath) else {
-            return (false, nil, "could not reopen destination for verification", false)
+            return (false, [:], "could not reopen destination for verification", false)
         }
         defer { try? handle.close() }
 
-        let hasher = StreamingXXH64()
+        let hasher = MultiHasher(hashAlgorithms)
         do {
             while true {
                 if config.shouldStop() {
-                    return (false, nil, nil, true)
+                    return (false, [:], nil, true)
                 }
                 guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
                 hasher.update(chunk)
                 config.onChunk?()
             }
         } catch {
-            return (false, nil, "read error during verification: \(error)", false)
+            return (false, [:], "read error during verification: \(error)", false)
         }
 
-        let hash = hasher.hexDigest
-        if hash == expectedHash {
-            return (true, hash, nil, false)
+        let hashes = hasher.finalizeHex()
+        if let mismatchedAlgo = hashAlgorithms.first(where: { hashes[$0] != expectedHashes[$0] }) {
+            return (false, hashes, "hash mismatch (\(mismatchedAlgo.rawValue))", false)
         }
-        return (false, hash, "hash mismatch", false)
+        return (true, hashes, nil, false)
     }
 }

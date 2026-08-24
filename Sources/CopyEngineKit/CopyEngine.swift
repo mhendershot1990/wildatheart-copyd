@@ -78,7 +78,9 @@ public actor CopyEngine {
         destinations: [URL],
         label: String,
         targetFolderId: String,
-        mode: JobMode
+        mode: JobMode,
+        hashAlgos: [HashAlgorithm] = [.xxh64],
+        verifyMode: VerifyMode = .standard
     ) throws -> String {
         let scanned = try FileScanner.scan(root: source)
         let detectedClips = ClipDetector.detect(files: scanned)
@@ -183,7 +185,9 @@ public actor CopyEngine {
                 sourceVolumeUUID: sourceVolumeIdentity.uuid,
                 assetId: assetId,
                 bytesTotal: bytesTotal,
-                filesTotal: filesTotal
+                filesTotal: filesTotal,
+                hashAlgos: HashAlgoCSV.join(hashAlgos),
+                verifyMode: verifyMode
             ).insert(db)
 
             var destinationIds: [String] = []
@@ -215,6 +219,70 @@ public actor CopyEngine {
                         state: .pending
                     ).insert(db)
                 }
+            }
+        }
+
+        return jobId
+    }
+
+    /// V2-M3: creates a `.verify` job for an already-offloaded asset: re-reads
+    /// and re-hashes every existing `fileInstance` copy of that asset's files,
+    /// comparing against the hashes recorded when they were originally copied
+    /// (`file.xxh64` / `fileHash` rows). Writes nothing to media — this only
+    /// ever reads.
+    ///
+    /// Modeling note (simplest-correct choice, per the milestone spec): one
+    /// `copyTask` per existing `fileInstance` (not per `file`) — `sourcePath`
+    /// is the instance's `absolutePath`, so a file copied to three
+    /// destinations gets three independent verify tasks, one per copy. There
+    /// are no `copyDestination`/`copyTaskDestination` rows at all (mirrors
+    /// `.index` mode's "zero destinations" shape) since a verify task's
+    /// re-read target *is* the thing being checked, not something to fan out
+    /// to. `hashAlgos` selects which algorithms to re-check; any algorithm
+    /// that has no stored baseline (an asset never hashed with it) is simply
+    /// skipped for that comparison rather than counted as a mismatch.
+    public func createVerifyJob(
+        assetId: String,
+        label: String,
+        hashAlgos: [HashAlgorithm] = [.xxh64]
+    ) throws -> String {
+        let jobId = UUID().uuidString
+        let now = Date()
+
+        try bundle.dbPool.write { db in
+            guard let asset = try AssetRecord.fetchOne(db, key: assetId) else {
+                throw CopyEngineError.assetNotFound(assetId)
+            }
+            let files = try FileRecord.filter(Column("assetId") == assetId).fetchAll(db)
+            let fileIds = files.map(\.id)
+            let instances = fileIds.isEmpty
+                ? []
+                : try FileInstanceRecord.filter(fileIds.contains(Column("fileId"))).fetchAll(db)
+            let sizeByFileId = Dictionary(uniqueKeysWithValues: files.map { ($0.id, $0.sizeBytes) })
+
+            try CopyJobRecord(
+                id: jobId,
+                createdAt: now,
+                label: label,
+                state: .scheduled,
+                mode: .verify,
+                sourcePath: asset.originPath,
+                assetId: assetId,
+                bytesTotal: instances.reduce(Int64(0)) { $0 + (sizeByFileId[$1.fileId] ?? 0) },
+                filesTotal: instances.count,
+                hashAlgos: HashAlgoCSV.join(hashAlgos)
+            ).insert(db)
+
+            for instance in instances {
+                try CopyTaskRecord(
+                    id: UUID().uuidString,
+                    jobId: jobId,
+                    fileId: instance.fileId,
+                    sourcePath: instance.absolutePath,
+                    relativePath: instance.absolutePath,
+                    sizeBytes: sizeByFileId[instance.fileId] ?? 0,
+                    state: .pending
+                ).insert(db)
             }
         }
 
@@ -599,6 +667,13 @@ public actor CopyEngine {
         var jobConfig = self.config
         jobConfig.shouldStop = { [flag] in flag.isSet() }
 
+        // V2-M3: every job's `hashAlgos`/`verifyMode`/`mode` decides how its
+        // tasks are hashed/verified and which per-task routine drives them.
+        let jobForRun: CopyJobRecord? = (try? await dbPool.read { db in try CopyJobRecord.fetchOne(db, key: jobId) }) ?? nil
+        let jobMode = jobForRun?.mode ?? .offload
+        let hashAlgorithms = jobForRun.map { HashAlgoCSV.parse($0.hashAlgos) } ?? [.xxh64]
+        let verifyMode = jobForRun?.verifyMode ?? .standard
+
         let tasks = (try? await dbPool.read { db in
             try CopyTaskRecord
                 .filter(Column("jobId") == jobId)
@@ -620,7 +695,16 @@ public actor CopyEngine {
                 guard !flag.isSet(), let task = iterator.next() else { return }
                 inFlight += 1
                 group.addTask {
-                    Self.runTask(task, destinations: destinations, dbPool: dbPool, config: jobConfig, tracker: tracker)
+                    if jobMode == .verify {
+                        Self.runVerifyTask(
+                            task, dbPool: dbPool, config: jobConfig, hashAlgorithms: hashAlgorithms, tracker: tracker
+                        )
+                    } else {
+                        Self.runTask(
+                            task, destinations: destinations, dbPool: dbPool, config: jobConfig,
+                            hashAlgorithms: hashAlgorithms, verifyMode: verifyMode, tracker: tracker
+                        )
+                    }
                 }
             }
 
@@ -742,6 +826,8 @@ public actor CopyEngine {
         destinations: [CopyDestinationRecord],
         dbPool: DatabasePool,
         config: CopyEngineConfig,
+        hashAlgorithms: [HashAlgorithm],
+        verifyMode: VerifyMode,
         tracker: ProgressTracker
     ) {
         // 1. DB write BEFORE acting.
@@ -756,6 +842,8 @@ public actor CopyEngine {
             sourcePath: task.sourcePath,
             relativePath: task.relativePath,
             destinations: targets,
+            hashAlgorithms: hashAlgorithms,
+            verifyMode: verifyMode,
             config: config,
             onProgress: { tracker.addBytes($0) }
         )
@@ -796,15 +884,20 @@ public actor CopyEngine {
         }
 
         // Source fully read and (fanned-out) written; move to verifying and persist
-        // the source hash before re-reading destinations.
+        // the source hashes (xxh64 in its own column, everything else as JSON)
+        // before re-reading destinations.
         try? dbPool.write { db in
             guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
             t.sourceXXH64 = outcome.sourceHash
+            t.extraHashes = ExtraHashesJSON.encode(outcome.sourceHashes)
             t.state = .verifying
             try t.update(db)
         }
 
         let allVerified = outcome.destinationResults.allSatisfy { $0.verified }
+        // V2-M3: even if every destination verified, `.paranoid` mode's later
+        // re-read of the source can still fail the task outright.
+        let success = allVerified && outcome.paranoidMismatch == nil
 
         try? dbPool.write { db in
             for result in outcome.destinationResults {
@@ -813,24 +906,29 @@ public actor CopyEngine {
                     key: ["taskId": task.id, "destinationId": result.destinationId]
                 ) else { continue }
                 ctd.state = result.verified ? .verified : .failed
-                ctd.destXXH64 = result.hash
+                ctd.destXXH64 = result.hashes[.xxh64]
                 try ctd.update(db)
             }
 
             guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
-            if allVerified {
+            if success {
                 t.state = .done
-            } else {
-                let failedRoots = outcome.destinationResults.filter { !$0.verified }.map(\.rootPath)
+            } else if let paranoidMismatch = outcome.paranoidMismatch {
                 t.state = .failed
-                t.errorMessage = "verification failed at destination(s): \(failedRoots.joined(separator: ", "))"
+                t.errorMessage = paranoidMismatch
+            } else {
+                let failedResults = outcome.destinationResults.filter { !$0.verified }
+                let details = failedResults.map { "\($0.rootPath) (\($0.errorMessage ?? "hash mismatch"))" }
+                t.state = .failed
+                t.errorMessage = "verification failed at destination(s): \(details.joined(separator: ", "))"
             }
             try t.update(db)
 
-            // Only a fully-verified task creates fileInstance rows / updates the
-            // file's hash — a partially-failed task is a task-level failure, full
-            // stop, even if some of its destinations did verify.
-            if allVerified, let fileId = t.fileId {
+            // Only a fully-verified, non-paranoid-mismatched task creates
+            // fileInstance rows / updates the file's hash — a partially-failed
+            // task is a task-level failure, full stop, even if some of its
+            // destinations did verify.
+            if success, let fileId = t.fileId {
                 let now = Date()
                 for result in outcome.destinationResults {
                     try FileInstanceRecord(
@@ -838,15 +936,136 @@ public actor CopyEngine {
                         fileId: fileId,
                         rootPath: result.rootPath,
                         absolutePath: result.absolutePath,
-                        xxh64: result.hash ?? outcome.sourceHash,
+                        xxh64: result.hashes[.xxh64] ?? outcome.sourceHash,
                         verifiedAt: now,
-                        status: .verified
+                        status: .verified,
+                        extraHashes: ExtraHashesJSON.encode(result.hashes)
                     ).insert(db)
                 }
                 if var file = try FileRecord.fetchOne(db, key: fileId) {
                     file.xxh64 = outcome.sourceHash
                     file.hashedAt = now
                     try file.update(db)
+                }
+                // fileHash rows for every requested algorithm (including
+                // `xxh64`, which also lives on `file.xxh64`) — "last write
+                // wins" via `INSERT OR REPLACE`, since a file can be
+                // re-offloaded/re-indexed.
+                for algo in hashAlgorithms {
+                    guard let value = outcome.sourceHashes[algo] else { continue }
+                    try FileHashRecord(fileId: fileId, algo: algo.rawValue, value: value, hashedAt: now)
+                        .insert(db, onConflict: .replace)
+                }
+            }
+        }
+    }
+
+    /// V2-M3: drives one `.verify`-job task — re-reading and re-hashing an
+    /// existing `fileInstance` copy (`task.sourcePath` is that instance's
+    /// `absolutePath`) and comparing against the baseline recorded when it
+    /// was originally copied (`file.xxh64` / `fileHash` rows). Writes nothing
+    /// to media; only ever reads. Reuses `CopyPipeline.copyAndVerify` with
+    /// zero destinations — the same "hash-only read, nothing written" shape
+    /// `.index` mode already relies on — so there's no second pipeline
+    /// routine to keep in sync with the first.
+    private static func runVerifyTask(
+        _ task: CopyTaskRecord,
+        dbPool: DatabasePool,
+        config: CopyEngineConfig,
+        hashAlgorithms: [HashAlgorithm],
+        tracker: ProgressTracker
+    ) {
+        // 1. DB write BEFORE acting.
+        try? dbPool.write { db in
+            guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+            t.state = .verifying
+            try t.update(db)
+        }
+
+        let outcome = CopyPipeline.copyAndVerify(
+            sourcePath: task.sourcePath,
+            relativePath: task.relativePath,
+            destinations: [],
+            hashAlgorithms: hashAlgorithms,
+            verifyMode: .standard,
+            config: config,
+            onProgress: { tracker.addBytes($0) }
+        )
+
+        if outcome.stopped {
+            try? dbPool.write { db in
+                guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+                t.state = .pending
+                try t.update(db)
+            }
+            return
+        }
+
+        defer { tracker.fileCompleted() }
+
+        func fetchInstance(_ db: Database) throws -> FileInstanceRecord? {
+            guard let fileId = task.fileId else { return nil }
+            return try FileInstanceRecord
+                .filter(Column("fileId") == fileId)
+                .filter(Column("absolutePath") == task.sourcePath)
+                .fetchOne(db)
+        }
+
+        if let writeFailure = outcome.writeFailure {
+            try? dbPool.write { db in
+                guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+                t.state = .failed
+                t.errorMessage = writeFailure
+                try t.update(db)
+                if var instance = try fetchInstance(db) {
+                    instance.status = .failed
+                    try instance.update(db)
+                }
+            }
+            return
+        }
+
+        try? dbPool.write { db in
+            guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+
+            // Compare every requested algorithm's re-read value against its
+            // stored baseline (`file.xxh64` for `.xxh64`, a `fileHash` row for
+            // everything else) — an algorithm with no baseline on file (this
+            // asset was never hashed with it) is skipped rather than treated
+            // as a mismatch.
+            var mismatchedAlgo: HashAlgorithm?
+            if let fileId = t.fileId {
+                let file = try FileRecord.fetchOne(db, key: fileId)
+                for algo in hashAlgorithms {
+                    guard let rereadValue = outcome.sourceHashes[algo] else { continue }
+                    let baseline: String?
+                    if algo == .xxh64 {
+                        baseline = file?.xxh64
+                    } else {
+                        baseline = try FileHashRecord.fetchOne(db, key: ["fileId": fileId, "algo": algo.rawValue])?.value
+                    }
+                    if let baseline, baseline != rereadValue {
+                        mismatchedAlgo = algo
+                        break
+                    }
+                }
+            }
+
+            if let mismatchedAlgo {
+                t.state = .failed
+                t.errorMessage = "verify mismatch (\(mismatchedAlgo.rawValue))"
+                try t.update(db)
+                if var instance = try fetchInstance(db) {
+                    instance.status = .failed
+                    try instance.update(db)
+                }
+            } else {
+                t.state = .done
+                t.extraHashes = ExtraHashesJSON.encode(outcome.sourceHashes)
+                try t.update(db)
+                if var instance = try fetchInstance(db) {
+                    instance.verifiedAt = Date()
+                    try instance.update(db)
                 }
             }
         }

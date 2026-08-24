@@ -140,7 +140,7 @@ private struct JobDetailContent: View {
                 JobStateBadge(state: job.state)
             }
             Text(job.sourcePath).font(.caption).foregroundStyle(.secondary)
-            Text("\(job.mode == .offload ? "Offload" : "Index in place") · \(job.filesDone)/\(job.filesTotal) files · " +
+            Text("\(Self.modeLabel(job.mode)) · \(job.filesDone)/\(job.filesTotal) files · " +
                  "\(ByteCountFormatter.string(fromByteCount: job.bytesDone, countStyle: .file)) of " +
                  ByteCountFormatter.string(fromByteCount: job.bytesTotal, countStyle: .file))
                 .font(.caption)
@@ -148,11 +148,22 @@ private struct JobDetailContent: View {
         }
     }
 
+    /// V2-M3: `.verify`/`.mhlVerify` jobs write nothing anywhere, same as
+    /// `.index` — "Offload" is the only mode that actually has destinations.
+    private static func modeLabel(_ mode: JobMode) -> String {
+        switch mode {
+        case .offload: return "Offload"
+        case .index: return "Index in place"
+        case .verify: return "Verify copies"
+        case .mhlVerify: return "Verify against MHL"
+        }
+    }
+
     private var destinationSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Destinations").font(.headline)
             if destinations.isEmpty {
-                Text(job.mode == .index ? "None (index in place)" : "—")
+                Text(job.mode == .offload ? "—" : "None (\(Self.modeLabel(job.mode).lowercased()))")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {

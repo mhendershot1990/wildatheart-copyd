@@ -728,4 +728,130 @@ final class LibraryKitTests: XCTestCase {
         XCTAssertEqual(fetchedCard?.cameraVendor, .arri)
         XCTAssertEqual(fetchedCard?.reelName, "C001R25P")
     }
+
+    // MARK: 16. V2-M3 — `v4` migration: copyJob rebuild + fileHash + extraHashes
+
+    /// Builds a v3-shaped database (migrated only up to "v3", i.e. before
+    /// `copyJob` gained `hashAlgos`/`verifyMode` and its widened `mode`
+    /// CHECK), inserts a v3-shaped `copyJob` row by hand, then migrates the
+    /// rest of the way to "v4" — the standard create-copy-drop-rename table
+    /// rebuild SQLite's missing `ALTER ... CHECK` forces. The pre-existing
+    /// row must survive with the new columns defaulted, and the widened
+    /// CHECK must now accept `'verify'`/`'mhlVerify'`.
+    func testV3ToV4MigrationRebuildsCopyJobPreservingRowsAndWidensCheck() throws {
+        let url = makeBundleURL()
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let dbURL = url.appendingPathComponent("library.sqlite", isDirectory: false)
+        let dbPool = try DatabasePool(path: dbURL.path)
+
+        try Migrations.makeMigrator().migrate(dbPool, upTo: "v3")
+
+        let preExistingJobId = UUID().uuidString
+        let createdAt = Date()
+        try dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO copyJob (
+                    id, createdAt, label, state, mode, sourcePath, sourceVolumeUUID, assetId,
+                    bytesTotal, bytesDone, filesTotal, filesDone, startedAt, finishedAt, errorSummary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    preExistingJobId, createdAt, "Pre-v4 job", "completed", "offload", "/Volumes/Card1", nil, nil,
+                    1000, 1000, 1, 1, createdAt, createdAt, nil,
+                ]
+            )
+        }
+
+        // A v3-shaped `mode` value the pre-widened CHECK would have rejected
+        // must not be insertable yet — sanity-checking that we really are
+        // still on "v3" before migrating further.
+        XCTAssertThrowsError(try dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO copyJob (id, createdAt, label, state, mode, sourcePath, bytesTotal, bytesDone, filesTotal, filesDone)
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0)
+                """,
+                arguments: [UUID().uuidString, Date(), "should fail", "scheduled", "verify", "/Volumes/X"]
+            )
+        })
+
+        // Now migrate the rest of the way (through "v4").
+        try Migrations.makeMigrator().migrate(dbPool)
+
+        let migratedJob = try dbPool.read { db in try CopyJobRecord.fetchOne(db, key: preExistingJobId) }
+        XCTAssertEqual(migratedJob?.label, "Pre-v4 job")
+        XCTAssertEqual(migratedJob?.state, .completed)
+        XCTAssertEqual(migratedJob?.mode, .offload)
+        XCTAssertEqual(migratedJob?.bytesTotal, 1000)
+        XCTAssertEqual(migratedJob?.hashAlgos, "xxh64", "pre-existing rows must default to xxh64-only")
+        XCTAssertEqual(migratedJob?.verifyMode, .standard, "pre-existing rows must default to standard verify")
+
+        // The widened CHECK now accepts 'verify'/'mhlVerify'.
+        try dbPool.write { db in
+            try CopyJobRecord(
+                id: UUID().uuidString, createdAt: Date(), label: "verify job", state: .scheduled,
+                mode: .verify, sourcePath: "/Volumes/Card1"
+            ).insert(db)
+            try CopyJobRecord(
+                id: UUID().uuidString, createdAt: Date(), label: "mhl verify job", state: .scheduled,
+                mode: .mhlVerify, sourcePath: "/Volumes/Card1"
+            ).insert(db)
+        }
+
+        // A still-invalid `mode` must still be rejected — the CHECK widened,
+        // it didn't disappear.
+        XCTAssertThrowsError(try dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO copyJob (id, createdAt, label, state, mode, sourcePath, bytesTotal, bytesDone, filesTotal, filesDone)
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0)
+                """,
+                arguments: [UUID().uuidString, Date(), "bogus", "scheduled", "bogus-mode", "/x"]
+            )
+        })
+
+        // `fileHash` exists with the expected shape, and `copyTask`/
+        // `fileInstance` both gained `extraHashes`.
+        try dbPool.write { db in
+            try FolderRecord(id: LibraryBundle.rootFolderID, parentId: nil, name: "Library").insert(db)
+        }
+        let asset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Asset")
+        try insert(asset, in: dbPool)
+        let file = makeFile(assetId: asset.id, relativePath: "a.mov", fileName: "a.mov", sizeBytes: 10)
+        try insert(file, in: dbPool)
+
+        try insert(FileHashRecord(fileId: file.id, algo: "md5", value: "deadbeef", hashedAt: Date()), in: dbPool)
+        let fetchedHash = try dbPool.read { db in
+            try FileHashRecord.fetchOne(db, key: ["fileId": file.id, "algo": "md5"])
+        }
+        XCTAssertEqual(fetchedHash?.value, "deadbeef")
+
+        let task = CopyTaskRecord(
+            id: UUID().uuidString, jobId: preExistingJobId, fileId: file.id, sourcePath: "/x/a.mov",
+            relativePath: "a.mov", sizeBytes: 10, state: .done, extraHashes: "{\"md5\":\"deadbeef\"}"
+        )
+        try insert(task, in: dbPool)
+        let fetchedTask = try dbPool.read { db in try CopyTaskRecord.fetchOne(db, key: task.id) }
+        XCTAssertEqual(fetchedTask?.extraHashes, "{\"md5\":\"deadbeef\"}")
+
+        let instance = FileInstanceRecord(
+            id: UUID().uuidString, fileId: file.id, rootPath: "/Volumes/Dest", absolutePath: "/Volumes/Dest/a.mov",
+            xxh64: "abcd", status: .verified, extraHashes: "{\"md5\":\"deadbeef\"}"
+        )
+        try insert(instance, in: dbPool)
+        let fetchedInstance = try dbPool.read { db in try FileInstanceRecord.fetchOne(db, key: instance.id) }
+        XCTAssertEqual(fetchedInstance?.extraHashes, "{\"md5\":\"deadbeef\"}")
+
+        // A `fileInstance` inserted without `extraHashes` (the default) reads
+        // back `nil`, same "ADD COLUMN defaults absent" discipline as v2/v3.
+        let plainInstance = FileInstanceRecord(
+            id: UUID().uuidString, fileId: file.id, rootPath: "/Volumes/Dest2", absolutePath: "/Volumes/Dest2/a.mov",
+            xxh64: "abcd", status: .verified
+        )
+        try insert(plainInstance, in: dbPool)
+        let fetchedPlainInstance = try dbPool.read { db in try FileInstanceRecord.fetchOne(db, key: plainInstance.id) }
+        XCTAssertNil(fetchedPlainInstance?.extraHashes)
+    }
 }

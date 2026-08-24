@@ -53,10 +53,35 @@ public enum JobState: String, Codable, Sendable, DatabaseValueConvertible {
     case completed
 }
 
-/// Whether a copy job writes to destinations (offload) or only indexes the source.
+/// What kind of work a copy job performs.
+///
+/// `.verify` and `.mhlVerify` are V2-M3/M4 additions to the `v4` migration's
+/// widened `copyJob.mode` CHECK — `.mhlVerify` (checking copied files against
+/// an external ASC-MHL manifest) isn't implemented until V2-M4, but the CHECK
+/// accepts it now so M4 needs no further schema rebuild.
 public enum JobMode: String, Codable, Sendable, DatabaseValueConvertible {
     case offload
     case index
+    /// Re-reads and re-hashes existing `fileInstance` copies of an asset's
+    /// files, comparing against previously stored hashes. Writes nothing to
+    /// media.
+    case verify
+    /// V2-M4: verify against an external ASC-MHL manifest. Not implemented
+    /// until then; reserved here only so `v4`'s CHECK constraint never needs
+    /// a second rebuild.
+    case mhlVerify
+}
+
+/// How thoroughly a copy job verifies its work.
+///
+/// `.standard` (the default) verifies every destination against the
+/// in-memory source hash computed during the copy pass. `.paranoid`
+/// additionally re-reads the SOURCE file from disk after every destination
+/// has verified, and re-hashes it, to catch the source itself having changed
+/// or been misread between the original read and now.
+public enum VerifyMode: String, Codable, Sendable, DatabaseValueConvertible {
+    case standard
+    case paranoid
 }
 
 /// State of a single per-file copy task within a job.

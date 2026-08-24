@@ -27,18 +27,27 @@ public struct CopyEngineConfig: Sendable {
     /// specific chunk to force a pause/cancel to land while a file is in flight).
     public var onChunk: (@Sendable () -> Void)?
 
+    /// V2-M3 test hook: called with the source file's URL once every destination
+    /// has already verified, immediately before `.paranoid` verify mode re-reads
+    /// the source from disk for its second hash pass. Tests use this to mutate
+    /// the source in between the two passes and exercise the paranoid-mismatch
+    /// path. Never called in `.standard` verify mode.
+    public var preSourceReReadHook: (@Sendable (URL) -> Void)?
+
     public init(
         chunkSize: Int = 8 * 1024 * 1024,
         maxConcurrentFiles: Int = 2,
         preVerifyHook: (@Sendable (URL) -> Void)? = nil,
         shouldStop: @escaping @Sendable () -> Bool = { false },
-        onChunk: (@Sendable () -> Void)? = nil
+        onChunk: (@Sendable () -> Void)? = nil,
+        preSourceReReadHook: (@Sendable (URL) -> Void)? = nil
     ) {
         self.chunkSize = chunkSize
         self.maxConcurrentFiles = maxConcurrentFiles
         self.preVerifyHook = preVerifyHook
         self.shouldStop = shouldStop
         self.onChunk = onChunk
+        self.preSourceReReadHook = preSourceReReadHook
     }
 }
 
@@ -49,4 +58,8 @@ public enum CopyEngineError: Error, Sendable, Equatable {
 
     /// `resume(jobId:)` was called on a job that isn't currently `.paused`.
     case jobNotPaused(String)
+
+    /// V2-M3: `createVerifyJob(assetId:...)` was given an asset id that
+    /// doesn't exist.
+    case assetNotFound(String)
 }

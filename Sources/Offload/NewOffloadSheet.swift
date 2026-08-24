@@ -31,6 +31,13 @@ struct NewOffloadSheet: View {
     @State private var mode: JobMode = .offload
     @State private var folderEntries: [FolderPickerEntry] = []
     @State private var isSubmitting = false
+    /// V2-M3: which extra algorithms (beyond the always-on `xxh64`) this job
+    /// computes, and how thoroughly it verifies. Hardcoded UI defaults for
+    /// now — a Settings window to change the app-wide default arrives in
+    /// V2-M5; this sheet is the only place to opt into anything beyond
+    /// `xxh64`/`.standard` until then.
+    @State private var extraHashAlgos: Set<HashAlgorithm> = []
+    @State private var verifyMode: VerifyMode = .standard
 
     private let mountedVolumes = Self.loadMountedVolumes()
 
@@ -49,6 +56,8 @@ struct NewOffloadSheet: View {
                 if mode == .offload {
                     destinationsSection
                 }
+
+                hashOptionsSection
 
                 TextField("Label", text: $label)
 
@@ -154,6 +163,43 @@ struct NewOffloadSheet: View {
         }
     }
 
+    // MARK: Hash algorithms / verify mode
+
+    /// V2-M3: `xxh64` is always on and its checkbox is disabled — it's the
+    /// primary hash every other part of the engine (fileInstance/copyTask
+    /// records, MHL manifests) already depends on. The other algorithms are
+    /// opt-in extras layered on top.
+    private var hashOptionsSection: some View {
+        Section("Hashing") {
+            HStack(spacing: 16) {
+                Toggle("xxh64", isOn: .constant(true)).disabled(true)
+                ForEach(Self.optionalAlgorithms, id: \.self) { algo in
+                    Toggle(algo.displayName, isOn: binding(for: algo))
+                }
+            }
+            Picker("Verify", selection: $verifyMode) {
+                Text("Standard").tag(VerifyMode.standard)
+                Text("Paranoid (re-read source)").tag(VerifyMode.paranoid)
+            }
+            .pickerStyle(.radioGroup)
+        }
+    }
+
+    private static let optionalAlgorithms: [HashAlgorithm] = [.xxh3_64, .md5, .sha1, .sha256, .c4]
+
+    private func binding(for algo: HashAlgorithm) -> Binding<Bool> {
+        Binding(
+            get: { extraHashAlgos.contains(algo) },
+            set: { isOn in
+                if isOn { extraHashAlgos.insert(algo) } else { extraHashAlgos.remove(algo) }
+            }
+        )
+    }
+
+    private var selectedHashAlgos: [HashAlgorithm] {
+        [.xxh64] + Self.optionalAlgorithms.filter { extraHashAlgos.contains($0) }
+    }
+
     private func addDestination() {
         let panel = NSOpenPanel()
         panel.title = "Add Destination"
@@ -240,7 +286,9 @@ struct NewOffloadSheet: View {
                     destinations: mode == .offload ? destinations : [],
                     label: label,
                     targetFolderId: targetFolderId,
-                    mode: mode
+                    mode: mode,
+                    hashAlgos: selectedHashAlgos,
+                    verifyMode: verifyMode
                 )
                 try await engine.start(jobId: jobId)
                 model.kickThumbnails()

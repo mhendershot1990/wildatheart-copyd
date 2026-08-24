@@ -201,6 +201,77 @@ enum Migrations {
             }
         }
 
+        // V2-M3: HashKit — multi-algorithm hashing + verification modes.
+        //
+        // - New `fileHash` table: one row per (file, non-xxh64 algorithm).
+        // - `copyJob.mode`'s CHECK must widen to accept 'verify'/'mhlVerify',
+        //   plus two new NOT NULL columns (`hashAlgos`, `verifyMode`).
+        //   SQLite has no `ALTER ... CHECK`, so this is the standard
+        //   create-copy-drop-rename table rebuild. GRDB migrations run with
+        //   foreign keys *deferred* by default (checked once at commit,
+        //   not per-statement) — exactly what this needs: `copyDestination.
+        //   jobId`/`copyTask.jobId` keep pointing at the same `id` values
+        //   throughout, so the deferred check at commit is satisfied once
+        //   `copyJob_new` has been renamed back to `copyJob`.
+        // - `copyTask.extraHashes` / `fileInstance.extraHashes`: plain
+        //   ADD COLUMNs, no rebuild needed (same reasoning as "v2"/"v3").
+        // Never touches "v1"/"v2"/"v3" above.
+        migrator.registerMigration("v4") { db in
+            try db.create(table: FileHashRecord.databaseTableName) { t in
+                t.column("fileId", .text).notNull()
+                    .references(FileRecord.databaseTableName, onDelete: .cascade)
+                t.column("algo", .text).notNull()
+                t.column("value", .text).notNull()
+                t.column("hashedAt", .datetime).notNull()
+                t.primaryKey(["fileId", "algo"])
+            }
+
+            try db.create(table: "copyJob_new") { t in
+                t.column("id", .text).primaryKey()
+                t.column("createdAt", .datetime).notNull()
+                t.column("label", .text).notNull()
+                t.column("state", .text).notNull().check { [
+                    "scheduled", "running", "paused", "suspended", "cancelled", "failed", "completed",
+                ].contains($0) }
+                t.column("mode", .text).notNull()
+                    .check { ["offload", "index", "verify", "mhlVerify"].contains($0) }
+                t.column("sourcePath", .text).notNull()
+                t.column("sourceVolumeUUID", .text)
+                t.column("assetId", .text).references(AssetRecord.databaseTableName)
+                t.column("bytesTotal", .integer).notNull().defaults(to: 0)
+                t.column("bytesDone", .integer).notNull().defaults(to: 0)
+                t.column("filesTotal", .integer).notNull().defaults(to: 0)
+                t.column("filesDone", .integer).notNull().defaults(to: 0)
+                t.column("startedAt", .datetime)
+                t.column("finishedAt", .datetime)
+                t.column("errorSummary", .text)
+                t.column("hashAlgos", .text).notNull().defaults(to: "xxh64")
+                t.column("verifyMode", .text).notNull().defaults(to: "standard")
+                    .check { ["standard", "paranoid"].contains($0) }
+            }
+            try db.execute(sql: """
+                INSERT INTO copyJob_new (
+                    id, createdAt, label, state, mode, sourcePath, sourceVolumeUUID, assetId,
+                    bytesTotal, bytesDone, filesTotal, filesDone, startedAt, finishedAt, errorSummary,
+                    hashAlgos, verifyMode
+                )
+                SELECT
+                    id, createdAt, label, state, mode, sourcePath, sourceVolumeUUID, assetId,
+                    bytesTotal, bytesDone, filesTotal, filesDone, startedAt, finishedAt, errorSummary,
+                    'xxh64', 'standard'
+                FROM copyJob
+                """)
+            try db.drop(table: CopyJobRecord.databaseTableName)
+            try db.rename(table: "copyJob_new", to: CopyJobRecord.databaseTableName)
+
+            try db.alter(table: CopyTaskRecord.databaseTableName) { t in
+                t.add(column: "extraHashes", .text)
+            }
+            try db.alter(table: FileInstanceRecord.databaseTableName) { t in
+                t.add(column: "extraHashes", .text)
+            }
+        }
+
         return migrator
     }
 }

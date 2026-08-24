@@ -205,6 +205,10 @@ public struct FileInstanceRecord: Codable, Sendable, FetchableRecord, Persistabl
     public var xxh64: String
     public var verifiedAt: Date?
     public var status: FileInstanceStatus
+    /// V2-M3 (`v4` migration): JSON dictionary of every non-`xxh64` algorithm
+    /// computed for this destination copy, algorithm raw value -> hex/id
+    /// string. `nil` when the job only computed `xxh64` (the default).
+    public var extraHashes: String?
 
     public init(
         id: String,
@@ -213,7 +217,8 @@ public struct FileInstanceRecord: Codable, Sendable, FetchableRecord, Persistabl
         absolutePath: String,
         xxh64: String,
         verifiedAt: Date? = nil,
-        status: FileInstanceStatus
+        status: FileInstanceStatus,
+        extraHashes: String? = nil
     ) {
         self.id = id
         self.fileId = fileId
@@ -222,6 +227,32 @@ public struct FileInstanceRecord: Codable, Sendable, FetchableRecord, Persistabl
         self.xxh64 = xxh64
         self.verifiedAt = verifiedAt
         self.status = status
+        self.extraHashes = extraHashes
+    }
+}
+
+// MARK: - fileHash
+
+/// One additional (non-`xxh64`) algorithm's digest for a `file`, from V2-M3's
+/// `HashKit`. `xxh64` itself stays on `file.xxh64` exactly as before — this
+/// table only ever holds the extra algorithms a job's `hashAlgos` selected.
+/// Composite primary key `(fileId, algo)`: at most one row per algorithm per
+/// file, "last write wins" (`INSERT OR REPLACE`) if a file is ever re-hashed.
+public struct FileHashRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "fileHash"
+
+    public var fileId: String
+    /// A `HashAlgorithm.rawValue` (`CopyEngineKit` owns that enum; `LibraryKit`
+    /// stores it as a plain string to avoid a reverse dependency).
+    public var algo: String
+    public var value: String
+    public var hashedAt: Date
+
+    public init(fileId: String, algo: String, value: String, hashedAt: Date) {
+        self.fileId = fileId
+        self.algo = algo
+        self.value = value
+        self.hashedAt = hashedAt
     }
 }
 
@@ -246,6 +277,12 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
     public var startedAt: Date?
     public var finishedAt: Date?
     public var errorSummary: String?
+    /// V2-M3 (`v4` migration): CSV of `HashAlgorithm.rawValue`s this job
+    /// computes, e.g. `"xxh64,md5,c4"`. `CopyEngineKit` owns parsing/joining;
+    /// `LibraryKit` just stores the string. Always includes `xxh64`.
+    public var hashAlgos: String
+    /// V2-M3 (`v4` migration): `.standard` or `.paranoid`.
+    public var verifyMode: VerifyMode
 
     public init(
         id: String,
@@ -262,7 +299,9 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         filesDone: Int = 0,
         startedAt: Date? = nil,
         finishedAt: Date? = nil,
-        errorSummary: String? = nil
+        errorSummary: String? = nil,
+        hashAlgos: String = "xxh64",
+        verifyMode: VerifyMode = .standard
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -279,6 +318,8 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         self.startedAt = startedAt
         self.finishedAt = finishedAt
         self.errorSummary = errorSummary
+        self.hashAlgos = hashAlgos
+        self.verifyMode = verifyMode
     }
 }
 
@@ -317,6 +358,10 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
     public var sourceXXH64: String?
     public var attempt: Int
     public var errorMessage: String?
+    /// V2-M3 (`v4` migration): JSON dictionary of every non-`xxh64` algorithm
+    /// this task's `hashAlgos` computed, algorithm raw value -> hex/id
+    /// string. `nil` when the job only computed `xxh64` (the default).
+    public var extraHashes: String?
 
     public init(
         id: String,
@@ -328,7 +373,8 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
         state: TaskState,
         sourceXXH64: String? = nil,
         attempt: Int = 0,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        extraHashes: String? = nil
     ) {
         self.id = id
         self.jobId = jobId
@@ -340,6 +386,7 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
         self.sourceXXH64 = sourceXXH64
         self.attempt = attempt
         self.errorMessage = errorMessage
+        self.extraHashes = extraHashes
     }
 }
 
