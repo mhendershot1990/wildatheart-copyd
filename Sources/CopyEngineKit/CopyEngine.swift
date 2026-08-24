@@ -891,6 +891,14 @@ public actor CopyEngine {
             }
             switch state {
             case .completed, .failed, .cancelled, .paused:
+                // The terminal row is written before runJob's tail finishes its
+                // post-completion work (per-destination MHL manifests). Don't
+                // hand the terminal state to the caller until the run has fully
+                // returned, so "awaited job" implies "manifests on disk".
+                if runningJobIds.contains(jobId) {
+                    try await Task.sleep(nanoseconds: 5_000_000)
+                    continue
+                }
                 return state
             case .scheduled, .running, .suspended:
                 try await Task.sleep(nanoseconds: 5_000_000)

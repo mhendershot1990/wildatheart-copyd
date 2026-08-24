@@ -1,25 +1,31 @@
+import LibraryKit
 import SwiftUI
 
 /// The "Project Library" tab: three resizable horizontal panes.
 ///
-/// Deviation: uses SwiftUI's `HSplitView` directly rather than an
-/// `NSSplitView`-backed `NSViewControllerRepresentable` — it gives
-/// acceptable native drag-resizing out of the box, so the extra
-/// AppKit-bridging layer wasn't needed. Initial widths are set to
-/// roughly 1/5 · 3/5 · 1/5 of the window via `GeometryReader`; minimum
-/// widths (180pt sides, 320pt middle) are enforced with `.frame(minWidth:)`
-/// so a drag can't collapse a pane below something usable.
+/// V2-M9: now backed by `ProportionalHSplit` instead of a raw
+/// `GeometryReader` + SwiftUI `HSplitView` — the previous approach re-seeded
+/// its `idealWidth` fractions on every window resize (since `idealWidth` is
+/// just a one-time hint, not an enforced proportion) and never persisted the
+/// user's drag. `ProportionalHSplit` keeps the split as actual fractions of
+/// the available width across resizes, and this view persists them under
+/// `"library.splitFractions"` so they survive a relaunch.
 struct ProjectLibraryView: View {
+    @AppStorage("library.splitFractions") private var storedFractions = Self.defaultFractionsString
+
+    private static let defaultFractions: [CGFloat] = [0.2, 0.6, 0.2]
+    private static let defaultFractionsString = SplitFractionsCodec.encode(defaultFractions)
+
     var body: some View {
-        GeometryReader { geometry in
-            HSplitView {
-                FolderTreeView()
-                    .frame(minWidth: 180, idealWidth: geometry.size.width * 0.2)
-                MiddlePaneView()
-                    .frame(minWidth: 320, idealWidth: geometry.size.width * 0.6)
-                FileDetailPane()
-                    .frame(minWidth: 180, idealWidth: geometry.size.width * 0.2)
-            }
-        }
+        ProportionalHSplit(
+            fractions: splitFractionsBinding(stored: $storedFractions, default: Self.defaultFractions),
+            minPoints: [180, 320, 180],
+            maxFraction: [0.5, nil, 0.5],
+            panes: [
+                AnyView(FolderTreeView()),
+                AnyView(MiddlePaneView()),
+                AnyView(FileDetailPane()),
+            ]
+        )
     }
 }

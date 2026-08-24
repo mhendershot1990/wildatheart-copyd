@@ -16,7 +16,6 @@ struct ShellView: View {
     var body: some View {
         VStack(spacing: 0) {
             TopBar(activeJobsIndicator: activeJobsIndicator)
-            Divider()
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -144,16 +143,28 @@ struct ShellView: View {
     }
 }
 
+/// V2-M9: 44pt fixed-height chrome on `Theme.bgElevated` with a 1pt bottom
+/// `strokeDivider` rule (replacing the previous implicit-height `HStack` +
+/// bare `Divider()`). The tab switcher moved from a fixed-280pt segmented
+/// `Picker` to a pair of underline-style text buttons (`TabSwitcher` below)
+/// that size to their own content instead of a hardcoded width — an
+/// aesthetic call in the direction of Resolve/Silverstack-style tab chrome
+/// rather than a stock macOS control.
 private struct TopBar: View {
     @Environment(AppModel.self) private var model
     let activeJobsIndicator: LiveQuery<[CopyJobRecord]>
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Theme.s3) {
+            Image(systemName: "sdcard.fill")
+                .foregroundStyle(Theme.accent)
             Text(model.libraryName)
-                .font(.headline)
+                .font(Theme.rowTitle)
+                .foregroundStyle(Theme.textPrimary)
 
             Button("Offload…") { model.showNewOffloadSheet = true }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.accent)
                 .disabled(model.queries == nil || model.engine == nil)
 
             let runningCount = (activeJobsIndicator.value ?? []).filter { $0.state == .running }.count
@@ -162,8 +173,9 @@ private struct TopBar: View {
                     model.selectedTab = .transfer
                 } label: {
                     HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
+                        ProgressView().controlSize(.small).tint(Theme.accent)
                         Text("\(runningCount) job\(runningCount == 1 ? "" : "s")")
+                            .foregroundStyle(Theme.textSecondary)
                     }
                 }
                 .buttonStyle(.plain)
@@ -171,16 +183,66 @@ private struct TopBar: View {
 
             Spacer()
 
-            Picker("Tab", selection: Bindable(model).selectedTab) {
-                ForEach(AppTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
+            TabSwitcher()
+        }
+        .padding(.horizontal, Theme.s3)
+        .frame(height: 44)
+        .frame(maxWidth: .infinity)
+        .background(Theme.bgElevated)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Theme.strokeDivider).frame(height: 1)
+        }
+    }
+}
+
+/// The `AppTab` switcher: one text button per tab, active tab in
+/// `textPrimary` with a 2pt accent underline, inactive in `textSecondary` —
+/// no fixed width, unlike the segmented `Picker` it replaced.
+private struct TabSwitcher: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        HStack(spacing: Theme.s4) {
+            ForEach(AppTab.allCases) { tab in
+                TabSwitcherButton(
+                    title: Self.shortLabel(tab),
+                    isActive: model.selectedTab == tab
+                ) {
+                    model.selectedTab = tab
                 }
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(width: 280)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+    }
+
+    /// `AppTab.rawValue` ("Project Library" / "Transfer View") is the
+    /// File-menu-era long form still used elsewhere (e.g. `Identifiable`'s
+    /// `id`) — this tab switcher wants the shorter "Library"/"Transfer"
+    /// labels the client's mock uses instead, without changing `AppTab`
+    /// itself (out of this milestone's touched-files scope).
+    private static func shortLabel(_ tab: AppTab) -> String {
+        switch tab {
+        case .library: return "Library"
+        case .transfer: return "Transfer"
+        }
+    }
+}
+
+private struct TabSwitcherButton: View {
+    let title: String
+    let isActive: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(Theme.rowTitle)
+                    .foregroundStyle(isActive ? Theme.textPrimary : Theme.textSecondary)
+                Rectangle()
+                    .fill(isActive ? Theme.accent : Color.clear)
+                    .frame(height: 2)
+            }
+        }
+        .buttonStyle(.plain)
     }
 }

@@ -15,6 +15,7 @@ struct RootView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 600)
+        .background(Theme.bgBase)
         .task { model.launchIfNeeded() }
         .alert("Error", isPresented: errorPresented) {
             Button("OK", role: .cancel) {}

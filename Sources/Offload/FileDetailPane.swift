@@ -225,7 +225,7 @@ private struct SingleFileDetail: View {
         if let player {
             VideoPlayer(player: player)
                 .frame(width: 280, height: 280 * 9 / 16)
-                .background(RoundedRectangle(cornerRadius: 8).fill(.black.opacity(0.05)))
+                .background(RoundedRectangle(cornerRadius: 8).fill(Theme.bgElevated))
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 thumbnailOrIcon(for: file)

@@ -52,7 +52,6 @@ struct MiddlePaneView: View {
 
             if mode != .metadata {
                 groupClipsRow
-                Divider()
             }
 
             Divider()
