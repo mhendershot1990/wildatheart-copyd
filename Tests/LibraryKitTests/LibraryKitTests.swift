@@ -693,4 +693,39 @@ final class LibraryKitTests: XCTestCase {
 
         XCTAssertNil(try queries.middleFrameFile(clipId: "nonexistent-clip"))
     }
+
+    // MARK: 15. V2-M2 — `v3` migration: asset.cameraVendor / asset.reelName
+
+    func testAssetCameraVendorAndReelNameColumns() throws {
+        let bundle = try makeBundle()
+
+        // A pre-existing-style insert (as `makeAsset` produces, with no
+        // vendor/reel passed) must still succeed after the `v3` ALTER ADD
+        // COLUMN, and read back `nil` for both new columns.
+        let plainAsset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Plain")
+        try insert(plainAsset, in: bundle.dbPool)
+
+        let fetchedPlain = try bundle.dbPool.read { db in try AssetRecord.fetchOne(db, key: plainAsset.id) }
+        XCTAssertNil(fetchedPlain?.cameraVendor)
+        XCTAssertNil(fetchedPlain?.reelName)
+
+        // A card asset with both new columns populated round-trips correctly.
+        let cardAsset = AssetRecord(
+            id: UUID().uuidString,
+            folderId: LibraryBundle.rootFolderID,
+            name: "Card",
+            kind: .cameraCard,
+            originPath: "/Volumes/A001",
+            registeredAt: Date(),
+            registrationMode: .offload,
+            cameraVendor: .arri,
+            reelName: "C001R25P"
+        )
+        try insert(cardAsset, in: bundle.dbPool)
+
+        let fetchedCard = try bundle.dbPool.read { db in try AssetRecord.fetchOne(db, key: cardAsset.id) }
+        XCTAssertEqual(fetchedCard?.kind, .cameraCard)
+        XCTAssertEqual(fetchedCard?.cameraVendor, .arri)
+        XCTAssertEqual(fetchedCard?.reelName, "C001R25P")
+    }
 }

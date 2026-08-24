@@ -38,6 +38,15 @@ public struct AssetRecord: Codable, Sendable, FetchableRecord, PersistableRecord
     public var totalBytes: Int64
     public var fileCount: Int
     public var notes: String?
+    /// The camera/card vendor `CardDetector` recognized at offload time, or
+    /// `nil` for a plain folder / an unrecognized card layout. V2-M2 (`v3`
+    /// migration, `ALTER ADD COLUMN`) — defaults `nil` so every pre-existing
+    /// row (and every insert that doesn't pass it) is unaffected.
+    public var cameraVendor: CameraVendor?
+    /// The best-effort reel/roll name `CardDetector` derived (e.g. `"A001"`,
+    /// `"C001R25P"`), or `nil` when not a recognized card or the reel
+    /// couldn't be determined. V2-M2, same `v3` migration as `cameraVendor`.
+    public var reelName: String?
 
     public init(
         id: String,
@@ -51,7 +60,9 @@ public struct AssetRecord: Codable, Sendable, FetchableRecord, PersistableRecord
         registrationMode: RegistrationMode,
         totalBytes: Int64 = 0,
         fileCount: Int = 0,
-        notes: String? = nil
+        notes: String? = nil,
+        cameraVendor: CameraVendor? = nil,
+        reelName: String? = nil
     ) {
         self.id = id
         self.folderId = folderId
@@ -65,6 +76,8 @@ public struct AssetRecord: Codable, Sendable, FetchableRecord, PersistableRecord
         self.totalBytes = totalBytes
         self.fileCount = fileCount
         self.notes = notes
+        self.cameraVendor = cameraVendor
+        self.reelName = reelName
     }
 }
 

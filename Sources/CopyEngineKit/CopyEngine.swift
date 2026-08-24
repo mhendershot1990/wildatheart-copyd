@@ -82,6 +82,12 @@ public actor CopyEngine {
     ) throws -> String {
         let scanned = try FileScanner.scan(root: source)
         let detectedClips = ClipDetector.detect(files: scanned)
+        // V2-M2: a shallow scan of `source` itself (never the already-scanned
+        // file list — `CardDetector` needs directory *names* `FileScanner` may
+        // not even have descended into) decides whether this is a recognized
+        // camera card, and if so, which vendor/reel.
+        let cardDetection = CardDetector.detect(root: source)
+        let sourceVolumeIdentity = Self.volumeIdentity(for: source)
         let bytesTotal = scanned.reduce(Int64(0)) { $0 + $1.sizeBytes }
         let filesTotal = scanned.count
         let now = Date()
@@ -89,21 +95,23 @@ public actor CopyEngine {
         let assetId = UUID().uuidString
 
         try bundle.dbPool.write { db in
-            // Simplest option for v1: an asset is always registered as `.folder`.
-            // Distinguishing a bona fide camera-card volume root would need volume
-            // metadata (e.g. checking against mounted-volume roots) that this
-            // milestone doesn't have a source for yet; `.cameraCard` classification
-            // is left for a later milestone that has that context.
+            // V2-M2: `.cameraCard` vs `.folder` now comes from `CardDetector`
+            // rather than always being `.folder` (v1's "simplest option" until
+            // this milestone had the detection logic to do otherwise).
             let asset = AssetRecord(
                 id: assetId,
                 folderId: targetFolderId,
                 name: source.lastPathComponent,
-                kind: .folder,
+                kind: cardDetection.isCameraCard ? .cameraCard : .folder,
+                originVolumeName: sourceVolumeIdentity.name,
+                originVolumeUUID: sourceVolumeIdentity.uuid,
                 originPath: source.path,
                 registeredAt: now,
                 registrationMode: mode == .offload ? .offload : .indexed,
                 totalBytes: bytesTotal,
-                fileCount: filesTotal
+                fileCount: filesTotal,
+                cameraVendor: cardDetection.vendor,
+                reelName: cardDetection.reelName
             )
             try asset.insert(db)
 
@@ -172,6 +180,7 @@ public actor CopyEngine {
                 state: .scheduled,
                 mode: mode,
                 sourcePath: source.path,
+                sourceVolumeUUID: sourceVolumeIdentity.uuid,
                 assetId: assetId,
                 bytesTotal: bytesTotal,
                 filesTotal: filesTotal
@@ -181,7 +190,10 @@ public actor CopyEngine {
             for destination in destinations {
                 let destinationId = UUID().uuidString
                 destinationIds.append(destinationId)
-                try CopyDestinationRecord(id: destinationId, jobId: jobId, rootPath: destination.path).insert(db)
+                let destinationVolumeUUID = Self.volumeIdentity(for: destination).uuid
+                try CopyDestinationRecord(
+                    id: destinationId, jobId: jobId, rootPath: destination.path, volumeUUID: destinationVolumeUUID
+                ).insert(db)
             }
 
             for scannedFile in scanned {
@@ -207,6 +219,30 @@ public actor CopyEngine {
         }
 
         return jobId
+    }
+
+    /// V2-M2: best-effort volume identity for `url` — these `asset`/`copyJob`/
+    /// `copyDestination` columns existed since v1 but were never populated.
+    /// Nil-tolerant by design: `URLResourceValues` for a plain folder still
+    /// resolves to *some* volume (whichever one it happens to sit on, most
+    /// often the boot volume) rather than throwing, so this simply reports
+    /// whatever it finds — a plain folder's origin volume UUID being "just the
+    /// boot volume's" is expected, not an error case. `.volumeURLKey` is
+    /// fetched alongside `.volumeNameKey`/`.volumeUUIDStringKey` per the
+    /// milestone's note (it's how a caller could tell whether `url` itself
+    /// sits at a volume's own root), but isn't persisted anywhere — there's
+    /// no dedicated column for it, and every real offload source/destination
+    /// is either a mounted volume's root or a folder living on one, so the
+    /// name/UUID pair alone is what the schema asks for. Returns `(nil, nil)`
+    /// only if resolving resource values fails outright (e.g. `url` no
+    /// longer exists).
+    private static func volumeIdentity(for url: URL) -> (name: String?, uuid: String?) {
+        guard let values = try? url.resourceValues(
+            forKeys: [.volumeNameKey, .volumeUUIDStringKey, .volumeURLKey]
+        ) else {
+            return (nil, nil)
+        }
+        return (values.volumeName, values.volumeUUIDString)
     }
 
     /// Milestone 8: `ThumbnailKit` only ever processes rows left `pending` here —

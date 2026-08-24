@@ -190,6 +190,17 @@ enum Migrations {
             )
         }
 
+        // V2-M2: camera-card intelligence. Two ADD COLUMNs on `asset` only —
+        // `CardDetector`'s vendor guess and best-effort reel name. No
+        // CHECK-constraint rebuild needed (same reasoning as "v2" above).
+        // Never touches "v1"/"v2" above.
+        migrator.registerMigration("v3") { db in
+            try db.alter(table: AssetRecord.databaseTableName) { t in
+                t.add(column: "cameraVendor", .text)
+                t.add(column: "reelName", .text)
+            }
+        }
+
         return migrator
     }
 }

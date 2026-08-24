@@ -405,4 +405,103 @@ final class CopyEngineTests: XCTestCase {
         XCTAssertNil(looseFile.clipId)
         XCTAssertEqual(looseFile.thumbState, .pending)
     }
+
+    // MARK: 7. V2-M2 — CardDetector wired into createJob
+
+    private func asset(_ assetId: String, in bundle: LibraryBundle) throws -> AssetRecord? {
+        try bundle.dbPool.read { db in try AssetRecord.fetchOne(db, key: assetId) }
+    }
+
+    /// A recognized ARRI card layout must make `createJob` register the
+    /// asset as `.cameraCard` with `cameraVendor`/`reelName` populated from
+    /// `CardDetector`, rather than v1's unconditional `.folder`.
+    func testCreateJobDetectsArriCardAndSetsVendorReel() async throws {
+        let sourceParent = try makeTempDir()
+        let root = sourceParent.appendingPathComponent("ArriCardFixture", isDirectory: true)
+        let clipDir = root
+            .appendingPathComponent("ocn", isDirectory: true)
+            .appendingPathComponent("C001R25P", isDirectory: true)
+            .appendingPathComponent("C001R25P", isDirectory: true)
+            .appendingPathComponent("C001C003_250110_R25P", isDirectory: true)
+        try FileManager.default.createDirectory(at: clipDir, withIntermediateDirectories: true)
+        for frame in 0..<5 {
+            let name = "C001C003_250110_R25P.\(String(format: "%07d", frame)).arx"
+            try Data([0]).write(to: clipDir.appendingPathComponent(name))
+        }
+
+        let bundle = try makeBundle()
+        let engine = CopyEngine(bundle: bundle)
+
+        let jobId = try await engine.createJob(
+            source: root, destinations: [], label: "arri card", targetFolderId: LibraryBundle.rootFolderID, mode: .index
+        )
+
+        guard let createdJob = try job(jobId, in: bundle), let assetId = createdJob.assetId else {
+            return XCTFail("job/asset missing")
+        }
+        guard let registeredAsset = try asset(assetId, in: bundle) else { return XCTFail("asset missing") }
+        XCTAssertEqual(registeredAsset.kind, .cameraCard)
+        XCTAssertEqual(registeredAsset.cameraVendor, .arri)
+        XCTAssertEqual(registeredAsset.reelName, "C001R25P")
+    }
+
+    /// v1 behavior preserved: a plain folder with no camera-card markers
+    /// stays `.folder` with `cameraVendor`/`reelName` both `nil`.
+    func testCreateJobPlainFolderStaysFolderKindWithNilVendor() async throws {
+        let sourceParent = try makeTempDir()
+        let layout = try FixtureCard.make(in: sourceParent)
+
+        let bundle = try makeBundle()
+        let engine = CopyEngine(bundle: bundle)
+
+        let jobId = try await engine.createJob(
+            source: layout.rootURL, destinations: [], label: "plain folder",
+            targetFolderId: LibraryBundle.rootFolderID, mode: .index
+        )
+
+        guard let createdJob = try job(jobId, in: bundle), let assetId = createdJob.assetId else {
+            return XCTFail("job/asset missing")
+        }
+        guard let registeredAsset = try asset(assetId, in: bundle) else { return XCTFail("asset missing") }
+        XCTAssertEqual(registeredAsset.kind, .folder, "unrecognized layout must stay .folder, matching v1")
+        XCTAssertNil(registeredAsset.cameraVendor)
+        XCTAssertNil(registeredAsset.reelName)
+    }
+
+    /// Volume-identity columns (`asset.originVolumeUUID`/`originVolumeName`,
+    /// `copyJob.sourceVolumeUUID`, `copyDestination.volumeUUID`) must never
+    /// crash `createJob` on a plain temp-dir source/destination, and must be
+    /// written whenever `URLResourceValues` actually resolves one — which it
+    /// does for any real, existing local path (the boot volume's own UUID,
+    /// absent a distinct card/external volume in this test environment).
+    func testCreateJobPopulatesVolumeIdentityWithoutCrashing() async throws {
+        let sourceParent = try makeTempDir()
+        let layout = try FixtureCard.make(in: sourceParent)
+        let dest = try makeTempDir().appendingPathComponent("dest", isDirectory: true)
+        try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+
+        let bundle = try makeBundle()
+        let engine = CopyEngine(bundle: bundle)
+
+        let jobId = try await engine.createJob(
+            source: layout.rootURL, destinations: [dest], label: "volume identity",
+            targetFolderId: LibraryBundle.rootFolderID, mode: .offload
+        )
+
+        guard let createdJob = try job(jobId, in: bundle), let assetId = createdJob.assetId else {
+            return XCTFail("job/asset missing")
+        }
+        guard let registeredAsset = try asset(assetId, in: bundle) else { return XCTFail("asset missing") }
+
+        if let expectedSourceUUID = try? layout.rootURL.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString {
+            XCTAssertEqual(createdJob.sourceVolumeUUID, expectedSourceUUID)
+            XCTAssertEqual(registeredAsset.originVolumeUUID, expectedSourceUUID)
+        }
+
+        let destinationRows = try destinations(for: jobId, in: bundle)
+        guard let destRow = destinationRows.first else { return XCTFail("missing destination row") }
+        if let expectedDestUUID = try? dest.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString {
+            XCTAssertEqual(destRow.volumeUUID, expectedDestUUID)
+        }
+    }
 }

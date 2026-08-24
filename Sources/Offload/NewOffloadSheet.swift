@@ -22,6 +22,11 @@ struct NewOffloadSheet: View {
     @State private var destinations: [URL] = []
     @State private var label = ""
     @State private var lastAutoLabel = ""
+    /// V2-M2: a shallow re-scan of `source` for camera-card markers, run
+    /// whenever it changes — drives the badge line below and the default
+    /// label's reel-name preference. `nil` when `source` isn't (yet, or
+    /// isn't) a recognized card.
+    @State private var cardDetection: CardDetection?
     @State private var targetFolderId = LibraryBundle.rootFolderID
     @State private var mode: JobMode = .offload
     @State private var folderEntries: [FolderPickerEntry] = []
@@ -99,6 +104,27 @@ struct NewOffloadSheet: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
+
+            if let cardDetection, cardDetection.isCameraCard {
+                Text("\(Self.vendorBadge(cardDetection.vendor)) camera card · Reel \(cardDetection.reelName ?? "unknown")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Simplest option for the "vendor glyph/name" badge text: a short emoji
+    /// glyph followed by the vendor's display name, rather than an SF Symbol
+    /// image (no obvious per-vendor system symbol exists) or a dedicated
+    /// asset catalog of camera-brand icons.
+    private static func vendorBadge(_ vendor: CameraVendor?) -> String {
+        switch vendor {
+        case .red: return "🔴 RED"
+        case .arri: return "🎬 ARRI"
+        case .sony: return "📷 Sony"
+        case .blackmagic: return "🎥 Blackmagic"
+        case .dji: return "🚁 DJI"
+        case nil: return "📼 Unknown"
         }
     }
 
@@ -143,17 +169,27 @@ struct NewOffloadSheet: View {
     // MARK: Label default
 
     private func updateLabelIfDefault(newSource: URL) {
-        let newDefault = Self.defaultLabel(for: newSource)
+        let detection = CardDetector.detect(root: newSource)
+        cardDetection = detection
+
+        let newDefault = Self.defaultLabel(for: newSource, cardDetection: detection)
+        // Only overwrite the label when it still matches the *previous*
+        // auto-generated default (or is empty) — i.e. only when the user
+        // hasn't typed their own label in the meantime.
         if label.isEmpty || label == lastAutoLabel {
             label = newDefault
         }
         lastAutoLabel = newDefault
     }
 
-    private static func defaultLabel(for source: URL) -> String {
+    /// `"<reelName ?? sourceFolderName> <yyyy-MM-dd>"` per the milestone spec
+    /// — a detected card's reel name takes priority over the source folder's
+    /// own name when both are available.
+    private static func defaultLabel(for source: URL, cardDetection: CardDetection?) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
-        return "\(source.lastPathComponent) \(formatter.string(from: Date()))"
+        let base = cardDetection?.reelName ?? source.lastPathComponent
+        return "\(base) \(formatter.string(from: Date()))"
     }
 
     // MARK: Library folder tree

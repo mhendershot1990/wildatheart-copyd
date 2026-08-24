@@ -11,12 +11,15 @@ import Observation
 /// `NSWorkspace` observers via `deinit`) in `AppModel.closeLibrary`.
 ///
 /// Path-under-volume check: a simple `hasPrefix` on standardized paths (v1).
-/// The more robust approach would resolve each job/destination's volume UUID
-/// (columns already exist — `CopyJobRecord.sourceVolumeUUID`,
-/// `CopyDestinationRecord.volumeUUID` — but nothing populates them yet) and match
-/// that against the mounted/unmounted volume's own UUID, which would survive a
-/// volume remounting under a different path. Paths are simplest-correct for v1
-/// since those UUID columns are still unpopulated.
+/// V2-M2: `CopyEngine.createJob` now populates `CopyJobRecord.sourceVolumeUUID`/
+/// `CopyDestinationRecord.volumeUUID`, so `isJob` prefers comparing those against
+/// the mounted/unmounted volume's own UUID (resolved from the mount/unmount
+/// notification's `volumeURL`) whenever both sides have one — that survives a
+/// volume remounting under a different path, which the path-prefix check alone
+/// cannot. The path check remains as a fallback for jobs/destinations created
+/// before this milestone (nil UUID columns) and for the case a volume's UUID
+/// can't be resolved (e.g. it's already gone by the time `didUnmountNotification`
+/// fires).
 @MainActor
 @Observable
 final class VolumeMonitor {
@@ -81,10 +84,11 @@ final class VolumeMonitor {
     private func handleUnmount(_ note: Notification) {
         guard let volumeURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
         let volumePath = Self.standardized(volumeURL.path)
+        let volumeUUID = Self.volumeUUID(for: volumeURL)
         guard let activeJobs = try? queries.activeJobs() else { return }
 
         for job in activeJobs where job.state == .running {
-            guard isJob(job, under: volumePath) else { continue }
+            guard isJob(job, under: volumePath, volumeUUID: volumeUUID) else { continue }
             let jobId = job.id
             let jobLabel = job.label
             let volumeName = volumeURL.lastPathComponent
@@ -100,12 +104,15 @@ final class VolumeMonitor {
     private func handleMount(_ note: Notification) {
         guard let volumeURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
         let volumePath = Self.standardized(volumeURL.path)
+        let volumeUUID = Self.volumeUUID(for: volumeURL)
         guard let activeJobs = try? queries.activeJobs() else { return }
 
         // One prompt at a time is sufficient for v1 — if several suspended jobs
         // match, the rest are still reachable (and resumable) from the Transfer
         // view's active-jobs list.
-        guard let match = activeJobs.first(where: { $0.state == .suspended && isJob($0, under: volumePath) }) else {
+        guard let match = activeJobs.first(where: {
+            $0.state == .suspended && isJob($0, under: volumePath, volumeUUID: volumeUUID)
+        }) else {
             return
         }
         reconnectPrompt = ReconnectPrompt(jobId: match.id, jobLabel: match.label, volumeName: volumeURL.lastPathComponent)
@@ -127,12 +134,28 @@ final class VolumeMonitor {
         suspendedNotice = nil
     }
 
-    // MARK: - Path helpers
+    // MARK: - Path / UUID helpers
 
-    private func isJob(_ job: CopyJobRecord, under volumePath: String) -> Bool {
+    /// UUID-first: if `volumeUUID` is non-nil and the job's (or one of its
+    /// destinations') own volume UUID column matches it, that's authoritative
+    /// regardless of path. Otherwise falls back to the standardized-path-prefix
+    /// check, same as v1.
+    private func isJob(_ job: CopyJobRecord, under volumePath: String, volumeUUID: String?) -> Bool {
+        if let volumeUUID, job.sourceVolumeUUID == volumeUUID { return true }
         if Self.isPath(job.sourcePath, under: volumePath) { return true }
         let destinations = (try? queries.destinations(jobId: job.id)) ?? []
-        return destinations.contains { Self.isPath($0.rootPath, under: volumePath) }
+        return destinations.contains { destination in
+            if let volumeUUID, destination.volumeUUID == volumeUUID { return true }
+            return Self.isPath(destination.rootPath, under: volumePath)
+        }
+    }
+
+    /// Best-effort volume UUID for a just-(un)mounted volume's URL. `nil` if
+    /// it can't be resolved — most notably, `didUnmountNotification` may fire
+    /// after the volume is already inaccessible, in which case `isJob` simply
+    /// falls back to the path check.
+    private static func volumeUUID(for volumeURL: URL) -> String? {
+        try? volumeURL.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
     }
 
     private static func standardized(_ path: String) -> String {

@@ -81,3 +81,13 @@ public enum ClipType: String, Codable, Sendable, DatabaseValueConvertible {
     case imageSequence
     case redClip
 }
+
+/// The camera/card vendor a `CardDetector` scan recognized, stored on
+/// `AssetRecord.cameraVendor` (V2-M2).
+public enum CameraVendor: String, Codable, Sendable, DatabaseValueConvertible {
+    case red
+    case arri
+    case sony
+    case blackmagic
+    case dji
+}

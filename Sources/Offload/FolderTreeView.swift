@@ -131,7 +131,11 @@ struct FolderTreeView: View {
 
         case let .asset(asset):
             let isSelected = model.selectedAssetId == asset.id
-            Label(asset.name, systemImage: "sdcard")
+            // V2-M2: icon by `AssetKind` — a `.cameraCard` asset (now that
+            // `CardDetector` actually produces some) gets the card glyph;
+            // a plain `.folder` asset gets a folder glyph instead of always
+            // showing "sdcard" regardless of kind.
+            Label(asset.name, systemImage: asset.kind == .cameraCard ? "sdcard" : "folder")
                 .padding(.vertical, 2)
                 .contentShape(Rectangle())
                 .listRowBackground(isSelected ? Color.accentColor.opacity(0.15) : Color.clear)
