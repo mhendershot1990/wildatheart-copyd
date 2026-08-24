@@ -1,4 +1,5 @@
 import AppKit
+import CopyEngineKit
 import LibraryKit
 import Observation
 import SwiftUI
@@ -138,6 +139,14 @@ private struct JobDetailContent: View {
             HStack {
                 Text(job.label).font(.title3.weight(.semibold))
                 JobStateBadge(state: job.state)
+                Spacer()
+                // V2-M4: legacy MHL v1 export only makes sense for a
+                // completed offload job — an `.index`/`.verify`/`.mhlVerify`
+                // job never wrote a verified copy anywhere `hashes()`
+                // covers, and an incomplete job has nothing to export yet.
+                Button("Export MHL v1…") { exportMHLv1() }
+                    .controlSize(.small)
+                    .disabled(job.mode != .offload || job.state != .completed)
             }
             Text(job.sourcePath).font(.caption).foregroundStyle(.secondary)
             Text("\(Self.modeLabel(job.mode)) · \(job.filesDone)/\(job.filesTotal) files · " +
@@ -273,5 +282,67 @@ private struct JobDetailContent: View {
     private func revealMHL(for destination: CopyDestinationRecord) {
         let url = URL(fileURLWithPath: destination.rootPath).appendingPathComponent("ascmhl")
         NSWorkspace.shared.open(url)
+    }
+
+    // MARK: MHL v1 export
+
+    /// NSSavePanel → build entries from every `done` task (all pages, not
+    /// just whatever `taskTableModel`'s current filter/page happens to have
+    /// loaded) → `MHLLegacyWriter`. Any algorithm without a v1 slot
+    /// (`xxh3`/`sha256`/`c4`) is simply dropped per entry by the writer
+    /// itself; this just hands it every hash the job actually computed.
+    private func exportMHLv1() {
+        guard let queries = model.queries else { return }
+
+        let panel = NSSavePanel()
+        panel.title = "Export MHL v1"
+        panel.nameFieldStringValue = "\(job.label).mhl"
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        guard panel.runModal() == .OK, var url = panel.url else { return }
+        if url.pathExtension.lowercased() != "mhl" {
+            url = url.appendingPathExtension("mhl")
+        }
+
+        let tasks = Self.loadAllDoneTasks(jobId: job.id, queries: queries)
+        let now = Date()
+        let entries = tasks.map { task -> MHLEntry in
+            var hashes = ExtraHashesJSON.decode(task.extraHashes)
+            if let sourceXXH64 = task.sourceXXH64 {
+                hashes[.xxh64] = sourceXXH64
+            }
+            return MHLEntry(relativePath: task.relativePath, sizeBytes: task.sizeBytes, hashes: hashes, hashDate: now)
+        }
+        let creator = MHLCreatorInfo(
+            toolName: AppInfo.appName,
+            toolVersion: MHLWriter.toolVersion,
+            hostname: ProcessInfo.processInfo.hostName,
+            creationDate: now
+        )
+
+        do {
+            try MHLLegacyWriter.write(to: url, entries: entries, creator: creator)
+        } catch {
+            model.presentError(error)
+        }
+    }
+
+    /// Pages through every `done` task for `jobId` — `tasksPage` never loads
+    /// everything in one call, so export walks every page rather than
+    /// relying on whatever `JobTaskTableModel` happens to have loaded for
+    /// the on-screen table.
+    private static func loadAllDoneTasks(jobId: String, queries: LibraryQueries) -> [CopyTaskRecord] {
+        var result: [CopyTaskRecord] = []
+        var anchor: String?
+        let pageSize = 500
+        while true {
+            guard let page = try? queries.tasksPage(jobId: jobId, state: .done, limit: pageSize, after: anchor) else {
+                break
+            }
+            result.append(contentsOf: page)
+            guard page.count == pageSize, let lastId = page.last?.id else { break }
+            anchor = lastId
+        }
+        return result
     }
 }

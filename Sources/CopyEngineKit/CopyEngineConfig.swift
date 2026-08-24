@@ -62,4 +62,9 @@ public enum CopyEngineError: Error, Sendable, Equatable {
     /// V2-M3: `createVerifyJob(assetId:...)` was given an asset id that
     /// doesn't exist.
     case assetNotFound(String)
+
+    /// V2-M4: `createMHLVerifyJob(manifestURL:...)` was given a URL that
+    /// doesn't exist, or exists but has no manifest this app can find
+    /// (neither a `.mhl` file nor a folder containing/named `ascmhl`).
+    case manifestNotFound(String)
 }

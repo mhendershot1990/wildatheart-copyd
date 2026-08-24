@@ -29,11 +29,16 @@ enum HashAlgoCSV {
 /// object of every *non*-`xxh64` algorithm computed, `HashAlgorithm.rawValue`
 /// -> hex/id string. `xxh64` itself is never duplicated here — it already has
 /// its own dedicated column on both tables.
-enum ExtraHashesJSON {
+///
+/// `public` (V2-M4): the "Export MHL v1…" UI needs to rebuild a full
+/// `[HashAlgorithm: String]` map from a task's `sourceXXH64` + `extraHashes`
+/// columns from outside `CopyEngineKit`, and this is the one place that
+/// already knows the JSON shape — simpler than duplicating it in `Offload`.
+public enum ExtraHashesJSON {
     /// `nil` when `hashes` has nothing beyond (or in place of) `.xxh64` — the
     /// common case of a job that only computes the primary hash keeps this
     /// column `NULL` rather than persisting an empty `"{}"`.
-    static func encode(_ hashes: [HashAlgorithm: String]) -> String? {
+    public static func encode(_ hashes: [HashAlgorithm: String]) -> String? {
         let extras = hashes.filter { $0.key != .xxh64 }
         guard !extras.isEmpty else { return nil }
         let dict = Dictionary(uniqueKeysWithValues: extras.map { ($0.key.rawValue, $0.value) })
@@ -44,7 +49,7 @@ enum ExtraHashesJSON {
     }
 
     /// `[:]` for `nil`/unparseable input.
-    static func decode(_ json: String?) -> [HashAlgorithm: String] {
+    public static func decode(_ json: String?) -> [HashAlgorithm: String] {
         guard let json, let data = json.data(using: .utf8) else { return [:] }
         guard let dict = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
         var result: [HashAlgorithm: String] = [:]

@@ -289,6 +289,118 @@ public actor CopyEngine {
         return jobId
     }
 
+    /// V2-M4: creates a `.mhlVerify` job: verifies files on disk under some
+    /// root against an *external* ASC-MHL/MHL-v1 manifest, rather than
+    /// against this library's own recorded hashes (`.verify` mode's job).
+    /// Writes nothing to media, and this asset-less job has no `assetId`.
+    ///
+    /// `manifestURL` may be:
+    /// - an `ascmhl` folder itself, or a folder that CONTAINS one — either
+    ///   way the LATEST generation (highest `NNNN`) is read as the
+    ///   authoritative manifest (`MHLReader.readLatestGeneration`), and the
+    ///   verify root is the folder the `ascmhl` folder lives in;
+    /// - a single `.mhl` file (an ASC-MHL v2 generation, or a legacy v1
+    ///   file) — the verify root is, per the v1 convention the milestone
+    ///   calls for, that file's own parent directory (one level up from
+    ///   `ascmhl/` first, if the file happens to live inside one).
+    ///
+    /// One `copyTask` per manifest entry (mirroring `.verify`'s "no
+    /// destinations" shape): `sourcePath` is `root/relativePath`, and the
+    /// manifest's expected hashes are stashed on the task itself
+    /// (`sourceXXH64` for `.xxh64`, `extraHashes` for everything else) since
+    /// there's no `file`/`fileHash` row to compare against for a manifest
+    /// that didn't come from this library.
+    ///
+    /// Extras detection (simplest correct implementation, per the milestone):
+    /// `FileScanner.scan(root:)` — which already always skips any `ascmhl`
+    /// directory by name — is run over the verify root, and every scanned
+    /// relative path absent from the manifest is recorded up front in
+    /// `errorSummary` as an informational note. This is a one-time,
+    /// creation-time snapshot: it does not re-scan for extras added after
+    /// the job is created, and (per the milestone) a job with only-extras
+    /// (every manifest entry itself verifies) still completes — `runJob`'s
+    /// existing completion path already leaves a successful job's
+    /// `errorSummary` untouched, so this note survives to `.completed`.
+    public func createMHLVerifyJob(manifestURL: URL, label: String) throws -> String {
+        let (root, manifest) = try Self.resolveMHLManifest(at: manifestURL)
+        let jobId = UUID().uuidString
+        let now = Date()
+
+        let manifestPaths = Set(manifest.entries.map(\.relativePath))
+        let scanned = (try? FileScanner.scan(root: root)) ?? []
+        let extraPaths = scanned.map(\.relativePath).filter { !manifestPaths.contains($0) }.sorted()
+        let algosUsed = Set(manifest.entries.flatMap { Array($0.hashes.keys) })
+
+        try bundle.dbPool.write { db in
+            try CopyJobRecord(
+                id: jobId,
+                createdAt: now,
+                label: label,
+                state: .scheduled,
+                mode: .mhlVerify,
+                sourcePath: root.path,
+                assetId: nil,
+                bytesTotal: manifest.entries.reduce(Int64(0)) { $0 + ($1.sizeBytes ?? 0) },
+                filesTotal: manifest.entries.count,
+                errorSummary: Self.extrasSummary(extraPaths),
+                hashAlgos: HashAlgoCSV.join(Array(algosUsed))
+            ).insert(db)
+
+            for entry in manifest.entries {
+                try CopyTaskRecord(
+                    id: UUID().uuidString,
+                    jobId: jobId,
+                    fileId: nil,
+                    sourcePath: root.appendingPathComponent(entry.relativePath).path,
+                    relativePath: entry.relativePath,
+                    sizeBytes: entry.sizeBytes ?? 0,
+                    state: .pending,
+                    sourceXXH64: entry.hashes[.xxh64],
+                    extraHashes: ExtraHashesJSON.encode(entry.hashes)
+                ).insert(db)
+            }
+        }
+
+        return jobId
+    }
+
+    /// `nil` when there are no extras (the common case) — matches
+    /// `errorSummary`'s existing "only set when there's something to say"
+    /// convention elsewhere in this file.
+    private static func extrasSummary(_ extraPaths: [String]) -> String? {
+        guard !extraPaths.isEmpty else { return nil }
+        let shown = extraPaths.prefix(5).joined(separator: ", ")
+        let more = extraPaths.count > 5 ? ", …" : ""
+        return "\(extraPaths.count) file\(extraPaths.count == 1 ? "" : "s") on disk not in manifest: \(shown)\(more)"
+    }
+
+    /// Resolves `manifestURL` (a `.mhl` file, an `ascmhl` folder, or a folder
+    /// containing one) to `(verify root, parsed manifest)`. See
+    /// `createMHLVerifyJob`'s doc for the exact rules.
+    private static func resolveMHLManifest(at manifestURL: URL) throws -> (root: URL, manifest: MHLReadResult) {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: manifestURL.path, isDirectory: &isDirectory) else {
+            throw CopyEngineError.manifestNotFound(manifestURL.path)
+        }
+
+        if isDirectory.boolValue {
+            let isAscmhlFolderItself = manifestURL.lastPathComponent == "ascmhl"
+            let ascmhlDir = isAscmhlFolderItself ? manifestURL : manifestURL.appendingPathComponent("ascmhl", isDirectory: true)
+            let root = isAscmhlFolderItself ? manifestURL.deletingLastPathComponent() : manifestURL
+            guard fm.fileExists(atPath: ascmhlDir.path) else {
+                throw CopyEngineError.manifestNotFound(manifestURL.path)
+            }
+            let manifest = try MHLReader.readLatestGeneration(ascmhlFolder: ascmhlDir)
+            return (root, manifest)
+        }
+
+        let manifest = try MHLReader.read(fileAt: manifestURL)
+        let parent = manifestURL.deletingLastPathComponent()
+        let root = parent.lastPathComponent == "ascmhl" ? parent.deletingLastPathComponent() : parent
+        return (root, manifest)
+    }
+
     /// V2-M2: best-effort volume identity for `url` — these `asset`/`copyJob`/
     /// `copyDestination` columns existed since v1 but were never populated.
     /// Nil-tolerant by design: `URLResourceValues` for a plain folder still
@@ -695,11 +807,14 @@ public actor CopyEngine {
                 guard !flag.isSet(), let task = iterator.next() else { return }
                 inFlight += 1
                 group.addTask {
-                    if jobMode == .verify {
+                    switch jobMode {
+                    case .verify:
                         Self.runVerifyTask(
                             task, dbPool: dbPool, config: jobConfig, hashAlgorithms: hashAlgorithms, tracker: tracker
                         )
-                    } else {
+                    case .mhlVerify:
+                        Self.runMHLVerifyTask(task, dbPool: dbPool, config: jobConfig, tracker: tracker)
+                    case .offload, .index:
                         Self.runTask(
                             task, destinations: destinations, dbPool: dbPool, config: jobConfig,
                             hashAlgorithms: hashAlgorithms, verifyMode: verifyMode, tracker: tracker
@@ -788,8 +903,14 @@ public actor CopyEngine {
         // timestamp (only `FileRecord.hashedAt` does, and tasks/files are a
         // many-to-... actually one-to-one here, but re-fetching each file just for
         // this timestamp isn't worth it for a metadata-only manifest).
+        //
+        // V2-M4: every algorithm the job actually computed (`task.extraHashes`,
+        // plus the always-present `sourceXXH64`) goes into the manifest now, not
+        // just `xxh64` — `MHLWriter` emits one element per entry per algorithm.
         let entries = doneTasks.map { task in
-            MHLEntry(relativePath: task.relativePath, sizeBytes: task.sizeBytes, xxh64: task.sourceXXH64 ?? "", hashDate: now)
+            var hashes = ExtraHashesJSON.decode(task.extraHashes)
+            hashes[.xxh64] = task.sourceXXH64 ?? ""
+            return MHLEntry(relativePath: task.relativePath, sizeBytes: task.sizeBytes, hashes: hashes, hashDate: now)
         }
 
         var failureNotes: [String] = []
@@ -1068,6 +1189,110 @@ public actor CopyEngine {
                     try instance.update(db)
                 }
             }
+        }
+    }
+
+    /// V2-M4: drives one `.mhlVerify`-job task — checking a file on disk
+    /// (`task.sourcePath`, under the manifest's verify root) against the
+    /// hashes an EXTERNAL manifest recorded for it, stashed on the task
+    /// itself at job-creation time (`sourceXXH64` / `extraHashes` — there's
+    /// no `file`/`fileHash` baseline to compare against, since this job has
+    /// no `assetId`). Writes nothing; only ever reads. Per the milestone: a
+    /// missing file fails immediately as `"missing"`; a size mismatch fails
+    /// immediately without ever hashing; otherwise the file is hashed with
+    /// whichever manifest algorithms it actually has an expected value for.
+    private static func runMHLVerifyTask(
+        _ task: CopyTaskRecord,
+        dbPool: DatabasePool,
+        config: CopyEngineConfig,
+        tracker: ProgressTracker
+    ) {
+        // 1. DB write BEFORE acting.
+        try? dbPool.write { db in
+            guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+            t.state = .verifying
+            try t.update(db)
+        }
+
+        func fail(_ message: String) {
+            tracker.fileCompleted()
+            try? dbPool.write { db in
+                guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+                t.state = .failed
+                t.errorMessage = message
+                try t.update(db)
+            }
+        }
+
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: task.sourcePath) else {
+            fail("missing")
+            return
+        }
+
+        if let attributes = try? fm.attributesOfItem(atPath: task.sourcePath),
+           let actualSize = attributes[.size] as? Int64,
+           actualSize != task.sizeBytes {
+            fail("size mismatch (expected \(task.sizeBytes), found \(actualSize))")
+            return
+        }
+
+        var expectedHashes = ExtraHashesJSON.decode(task.extraHashes)
+        if let sourceXXH64 = task.sourceXXH64 {
+            expectedHashes[.xxh64] = sourceXXH64
+        }
+        // Only re-hash with algorithms the manifest actually gave an
+        // expected value for; fall back to `.xxh64` alone (still hashing,
+        // even with nothing to compare) if the manifest entry had no
+        // recognized hash at all — simplest choice, keeps the task from
+        // silently auto-passing.
+        let algosToCheck = HashAlgorithm.allCases.filter { expectedHashes[$0] != nil }
+        let hashAlgorithms = algosToCheck.isEmpty ? [.xxh64] : algosToCheck
+
+        let outcome = CopyPipeline.copyAndVerify(
+            sourcePath: task.sourcePath,
+            relativePath: task.relativePath,
+            destinations: [],
+            hashAlgorithms: hashAlgorithms,
+            verifyMode: .standard,
+            config: config,
+            onProgress: { tracker.addBytes($0) }
+        )
+
+        if outcome.stopped {
+            try? dbPool.write { db in
+                guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+                t.state = .pending
+                try t.update(db)
+            }
+            return
+        }
+
+        defer { tracker.fileCompleted() }
+
+        if let writeFailure = outcome.writeFailure {
+            try? dbPool.write { db in
+                guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+                t.state = .failed
+                t.errorMessage = writeFailure
+                try t.update(db)
+            }
+            return
+        }
+
+        let mismatchedAlgo = hashAlgorithms.first { expectedHashes[$0] != nil && outcome.sourceHashes[$0] != expectedHashes[$0] }
+
+        try? dbPool.write { db in
+            guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+            if let mismatchedAlgo {
+                t.state = .failed
+                t.errorMessage = "hash mismatch (\(mismatchedAlgo.rawValue))"
+            } else {
+                t.state = .done
+                t.extraHashes = ExtraHashesJSON.encode(outcome.sourceHashes)
+                t.sourceXXH64 = outcome.sourceHashes[.xxh64]
+            }
+            try t.update(db)
         }
     }
 }

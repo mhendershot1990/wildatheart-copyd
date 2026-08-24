@@ -48,6 +48,15 @@ final class MHLWriterTests: XCTestCase {
         return hasher.hexDigest
     }
 
+    /// V2-M4: the real ascmhl chain format (root `ascmhldirectory`) links
+    /// generations by whole-file C4 id, not xxh64 — see `MHLWriter`'s doc.
+    private func recomputedC4(of url: URL) throws -> String {
+        let data = try Data(contentsOf: url)
+        let hasher = StreamingC4()
+        hasher.update(data)
+        return hasher.finalizeC4()
+    }
+
     // MARK: 1. Unit — structure
 
     func testWriteGenerationProducesExpectedStructure() throws {
@@ -123,6 +132,9 @@ final class MHLWriterTests: XCTestCase {
 
     // MARK: 2. Unit — sequencing + chain
 
+    /// V2-M4: a new/absent chain is always written in the real ascmhl spec
+    /// format (`ascmhldirectory` root, C4-hashed generation entries) — see
+    /// `MHLv2Tests` for the old-simplified-chain backward-compat case.
     func testTwoGenerationsSequenceAndChainCorrectly() throws {
         let destRoot = try makeTempDir().appendingPathComponent("Card", isDirectory: true)
         try FileManager.default.createDirectory(at: destRoot, withIntermediateDirectories: true)
@@ -141,6 +153,8 @@ final class MHLWriterTests: XCTestCase {
 
         let chainDocument = try XMLDocument(data: try Data(contentsOf: chainURL), options: [])
         guard let chainRoot = chainDocument.rootElement() else { return XCTFail("no chain root") }
+        XCTAssertEqual(chainRoot.name, "ascmhldirectory")
+        XCTAssertEqual(chainRoot.uri, "urn:ASC:MHL:DIRECTORY:v2.0")
         let hashlistElements = chainRoot.elements(forName: "hashlist")
         XCTAssertEqual(hashlistElements.count, 2)
 
@@ -156,10 +170,10 @@ final class MHLWriterTests: XCTestCase {
         XCTAssertEqual(first.elements(forName: "path").first?.stringValue, firstURL.lastPathComponent)
         XCTAssertEqual(second.elements(forName: "path").first?.stringValue, secondURL.lastPathComponent)
 
-        let expectedFirstHash = try recomputedXXH64(of: firstURL)
-        let expectedSecondHash = try recomputedXXH64(of: secondURL)
-        XCTAssertEqual(first.elements(forName: "xxh64").first?.stringValue, expectedFirstHash)
-        XCTAssertEqual(second.elements(forName: "xxh64").first?.stringValue, expectedSecondHash)
+        let expectedFirstHash = try recomputedC4(of: firstURL)
+        let expectedSecondHash = try recomputedC4(of: secondURL)
+        XCTAssertEqual(first.elements(forName: "c4").first?.stringValue, expectedFirstHash)
+        XCTAssertEqual(second.elements(forName: "c4").first?.stringValue, expectedSecondHash)
     }
 
     // MARK: 3. Integration — offload job writes manifests; index mode does not
