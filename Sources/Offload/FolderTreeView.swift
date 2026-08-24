@@ -59,6 +59,11 @@ struct FolderTreeView: View {
     @State private var deleteAssetId = ""
     @State private var deleteAssetFileCount = 0
 
+    /// V2-M6: shared with the asset context menu's "Export ▸" submenu —
+    /// there's only ever one export in flight from this view at a time, so a
+    /// single flag (rather than one per asset row) is the simplest option.
+    @State private var isExportingReport = false
+
     var body: some View {
         Group {
             if let root = tree.value {
@@ -68,6 +73,17 @@ struct FolderTreeView: View {
                     }
                 }
                 .listStyle(.sidebar)
+                .overlay(alignment: .bottom) {
+                    if isExportingReport {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Exporting…").font(.caption)
+                        }
+                        .padding(6)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                        .padding(.bottom, 6)
+                    }
+                }
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -152,6 +168,25 @@ struct FolderTreeView: View {
                     }
                     Divider()
                     Button("Verify Copies…") { verifyCopies(asset) }
+                    Divider()
+                    Menu("Export…") {
+                        Button("Report PDF…") {
+                            ReportExportController.exportAssetReportPDF(
+                                asset: asset, contactSheet: false, model: model, isExporting: $isExportingReport
+                            )
+                        }
+                        Button("Report PDF with Contact Sheet…") {
+                            ReportExportController.exportAssetReportPDF(
+                                asset: asset, contactSheet: true, model: model, isExporting: $isExportingReport
+                            )
+                        }
+                        Button("CSV…") {
+                            ReportExportController.exportAssetReportCSV(asset: asset, model: model, isExporting: $isExportingReport)
+                        }
+                        Button("ALE…") {
+                            ReportExportController.exportAssetALE(asset: asset, model: model, isExporting: $isExportingReport)
+                        }
+                    }
                 }
         }
     }

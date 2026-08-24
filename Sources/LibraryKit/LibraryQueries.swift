@@ -555,4 +555,53 @@ public struct LibraryQueries: Sendable {
             return try request.order(Column("id")).limit(limit).fetchAll(db)
         }
     }
+
+    // MARK: V2-M6 — report data gathering support
+
+    /// Every `fileHash` row for a batch of files, keyed `fileId -> (algo ->
+    /// value)`. Used by `ReportDataSource` (asset-scope reports) instead of a
+    /// raw SQL join — always called with a bounded batch of file ids (never
+    /// the whole asset at once), same discipline as `verifiedInstanceCounts`.
+    public func fileHashes(fileIds: [String]) throws -> [String: [String: String]] {
+        if fileIds.isEmpty { return [:] }
+        return try dbPool.read { db in
+            let rows = try FileHashRecord.filter(fileIds.contains(Column("fileId"))).fetchAll(db)
+            var result: [String: [String: String]] = [:]
+            for row in rows {
+                result[row.fileId, default: [:]][row.algo] = row.value
+            }
+            return result
+        }
+    }
+
+    /// A batch of `clip` rows by id, for resolving a batch of files'
+    /// `clipId` -> clip name lookups (report generation's file table).
+    public func clips(ids: [String]) throws -> [ClipRecord] {
+        if ids.isEmpty { return [] }
+        return try dbPool.read { db in try ClipRecord.filter(ids.contains(Column("id"))).fetchAll(db) }
+    }
+
+    /// A batch of `file` rows by id — used by job-scope report generation to
+    /// resolve a batch of `copyTask.fileId`s to their `clipId`/`mediaKind`
+    /// (for the contact sheet's clip-grouping) without a raw join.
+    public func filesByIds(_ ids: [String]) throws -> [FileRecord] {
+        if ids.isEmpty { return [] }
+        return try dbPool.read { db in try FileRecord.filter(ids.contains(Column("id"))).fetchAll(db) }
+    }
+
+    /// Every `copyTaskDestination` row for a batch of tasks, keyed `taskId ->
+    /// (destinationId -> state)`. Used by job-scope report generation for the
+    /// per-destination "verified?" columns, always called with a bounded
+    /// batch of task ids.
+    public func taskDestinationStates(taskIds: [String]) throws -> [String: [String: TaskDestinationState]] {
+        if taskIds.isEmpty { return [:] }
+        return try dbPool.read { db in
+            let rows = try CopyTaskDestinationRecord.filter(taskIds.contains(Column("taskId"))).fetchAll(db)
+            var result: [String: [String: TaskDestinationState]] = [:]
+            for row in rows {
+                result[row.taskId, default: [:]][row.destinationId] = row.state
+            }
+            return result
+        }
+    }
 }

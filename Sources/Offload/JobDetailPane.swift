@@ -1,5 +1,4 @@
 import AppKit
-import CopyEngineKit
 import LibraryKit
 import Observation
 import SwiftUI
@@ -114,6 +113,7 @@ private struct JobDetailContent: View {
     @State private var destinations: [CopyDestinationRecord] = []
     @State private var errorTasks: [CopyTaskRecord] = []
     @State private var hashedCount = 0
+    @State private var isExportingReport = false
 
     var body: some View {
         ScrollView {
@@ -140,13 +140,25 @@ private struct JobDetailContent: View {
                 Text(job.label).font(.title3.weight(.semibold))
                 JobStateBadge(state: job.state)
                 Spacer()
-                // V2-M4: legacy MHL v1 export only makes sense for a
-                // completed offload job — an `.index`/`.verify`/`.mhlVerify`
-                // job never wrote a verified copy anywhere `hashes()`
-                // covers, and an incomplete job has nothing to export yet.
-                Button("Export MHL v1…") { exportMHLv1() }
-                    .controlSize(.small)
-                    .disabled(job.mode != .offload || job.state != .completed)
+                if isExportingReport {
+                    ProgressView().controlSize(.small)
+                }
+                // V2-M6: report/CSV export makes sense for any job that's
+                // actually finished (completed or failed) — legacy MHL v1
+                // export keeps its own stricter, unchanged restriction (only
+                // a completed offload job ever wrote a verified copy
+                // anywhere `hashes()` covers).
+                Menu("Export…") {
+                    Button("Report PDF…") { exportReportPDF(contactSheet: false) }
+                    Button("Report PDF with Contact Sheet…") { exportReportPDF(contactSheet: true) }
+                    Button("CSV…") { exportReportCSV() }
+                    Divider()
+                    Button("Export MHL v1…") { exportMHLv1() }
+                        .disabled(job.mode != .offload || job.state != .completed)
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(job.state != .completed && job.state != .failed)
             }
             Text(job.sourcePath).font(.caption).foregroundStyle(.secondary)
             Text("\(Self.modeLabel(job.mode)) · \(job.filesDone)/\(job.filesTotal) files · " +
@@ -285,67 +297,25 @@ private struct JobDetailContent: View {
         NSWorkspace.shared.open(url)
     }
 
-    // MARK: MHL v1 export
+    // MARK: V2-M6 export menu
 
-    /// NSSavePanel → build entries from every `done` task (all pages, not
-    /// just whatever `taskTableModel`'s current filter/page happens to have
-    /// loaded) → `MHLLegacyWriter`. Any algorithm without a v1 slot
-    /// (`xxh3`/`sha256`/`c4`) is simply dropped per entry by the writer
-    /// itself; this just hands it every hash the job actually computed.
-    private func exportMHLv1() {
-        guard let queries = model.queries else { return }
-
-        let panel = NSSavePanel()
-        panel.title = "Export MHL v1"
-        panel.nameFieldStringValue = "\(job.label).mhl"
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        guard panel.runModal() == .OK, var url = panel.url else { return }
-        if url.pathExtension.lowercased() != "mhl" {
-            url = url.appendingPathExtension("mhl")
-        }
-
-        let tasks = Self.loadAllDoneTasks(jobId: job.id, queries: queries)
-        let now = Date()
-        let entries = tasks.map { task -> MHLEntry in
-            var hashes = ExtraHashesJSON.decode(task.extraHashes)
-            if let sourceXXH64 = task.sourceXXH64 {
-                hashes[.xxh64] = sourceXXH64
-            }
-            return MHLEntry(relativePath: task.relativePath, sizeBytes: task.sizeBytes, hashes: hashes, hashDate: now)
-        }
-        let operatorName = AppSettings.shared.operatorName
-        let creator = MHLCreatorInfo(
-            toolName: AppInfo.appName,
-            toolVersion: MHLWriter.toolVersion,
-            hostname: ProcessInfo.processInfo.hostName,
-            creationDate: now,
-            operatorName: operatorName.isEmpty ? nil : operatorName
+    /// All three actions just forward to `ReportExportController` — the
+    /// NSSavePanel + off-main dispatch + error-alert plumbing shared with
+    /// `FolderTreeView`'s asset-scope "Export ▸" menu.
+    private func exportReportPDF(contactSheet: Bool) {
+        ReportExportController.exportJobReportPDF(
+            job: job, contactSheet: contactSheet, model: model, isExporting: $isExportingReport
         )
-
-        do {
-            try MHLLegacyWriter.write(to: url, entries: entries, creator: creator)
-        } catch {
-            model.presentError(error)
-        }
     }
 
-    /// Pages through every `done` task for `jobId` — `tasksPage` never loads
-    /// everything in one call, so export walks every page rather than
-    /// relying on whatever `JobTaskTableModel` happens to have loaded for
-    /// the on-screen table.
-    private static func loadAllDoneTasks(jobId: String, queries: LibraryQueries) -> [CopyTaskRecord] {
-        var result: [CopyTaskRecord] = []
-        var anchor: String?
-        let pageSize = 500
-        while true {
-            guard let page = try? queries.tasksPage(jobId: jobId, state: .done, limit: pageSize, after: anchor) else {
-                break
-            }
-            result.append(contentsOf: page)
-            guard page.count == pageSize, let lastId = page.last?.id else { break }
-            anchor = lastId
-        }
-        return result
+    private func exportReportCSV() {
+        ReportExportController.exportJobReportCSV(job: job, model: model, isExporting: $isExportingReport)
+    }
+
+    /// Unchanged behavior from before this milestone — just relocated into
+    /// the new "Export ▸" menu and its implementation moved into
+    /// `ReportExportController` (shared plumbing, no UI-visible change).
+    private func exportMHLv1() {
+        ReportExportController.exportJobMHLv1(job: job, model: model)
     }
 }
