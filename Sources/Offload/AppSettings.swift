@@ -31,6 +31,8 @@ final class AppSettings {
         static let chunkSizeMiB = "settings.chunkSizeMiB"
         static let filesPerJobConcurrency = "settings.filesPerJobConcurrency"
         static let maxConcurrentJobs = "settings.maxConcurrentJobs"
+        static let syncPolicy = "settings.syncPolicy"
+        static let allowSharedSourceParallelJobs = "settings.allowSharedSourceParallelJobs"
         static let defaultMaxRetries = "settings.defaultMaxRetries"
         static let defaultPreserveAttributes = "settings.defaultPreserveAttributes"
         static let notifyOnCompleted = "settings.notifyOnCompleted"
@@ -70,6 +72,17 @@ final class AppSettings {
     /// `CopyEngineConfig.maxConcurrentJobs`'s default.
     var maxConcurrentJobs: Int {
         didSet { defaults.set(maxConcurrentJobs, forKey: Key.maxConcurrentJobs) }
+    }
+
+    /// V2-M8: `CopyEngineConfig.syncPolicy`'s default — the "Write safety"
+    /// picker in `SettingsView`.
+    var syncPolicy: SyncPolicy {
+        didSet { defaults.set(syncPolicy.rawValue, forKey: Key.syncPolicy) }
+    }
+
+    /// V2-M8: `CopyEngineConfig.allowSharedSourceParallelJobs`'s default.
+    var allowSharedSourceParallelJobs: Bool {
+        didSet { defaults.set(allowSharedSourceParallelJobs, forKey: Key.allowSharedSourceParallelJobs) }
     }
 
     /// `CopyJobRecord.maxRetries`'s default for newly-created jobs.
@@ -117,10 +130,19 @@ final class AppSettings {
         chunkSizeMiB = storedChunkSizeMiB ?? 8
 
         let storedFilesPerJobConcurrency = defaults.object(forKey: Key.filesPerJobConcurrency) as? Int
-        filesPerJobConcurrency = storedFilesPerJobConcurrency ?? 2
+        filesPerJobConcurrency = storedFilesPerJobConcurrency ?? 4
 
         let storedMaxConcurrentJobs = defaults.object(forKey: Key.maxConcurrentJobs) as? Int
         maxConcurrentJobs = storedMaxConcurrentJobs ?? 3
+
+        if let storedSyncPolicy = defaults.string(forKey: Key.syncPolicy),
+           let syncPolicyValue = SyncPolicy(rawValue: storedSyncPolicy) {
+            syncPolicy = syncPolicyValue
+        } else {
+            syncPolicy = .perJob
+        }
+
+        allowSharedSourceParallelJobs = (defaults.object(forKey: Key.allowSharedSourceParallelJobs) as? Bool) ?? false
 
         let storedDefaultMaxRetries = defaults.object(forKey: Key.defaultMaxRetries) as? Int
         defaultMaxRetries = storedDefaultMaxRetries ?? 1
@@ -146,6 +168,8 @@ final class AppSettings {
             chunkSize: max(1, chunkSizeMiB) * 1024 * 1024,
             maxConcurrentFiles: max(1, filesPerJobConcurrency),
             maxConcurrentJobs: max(1, maxConcurrentJobs),
+            syncPolicy: syncPolicy,
+            allowSharedSourceParallelJobs: allowSharedSourceParallelJobs,
             operatorName: operatorName.isEmpty ? nil : operatorName
         )
     }

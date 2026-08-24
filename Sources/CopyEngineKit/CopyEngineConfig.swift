@@ -1,12 +1,74 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
+
+/// V2-M8: how aggressively `CopyPipeline`/`CopyEngine` flush destination
+/// writes to physical media. `F_FULLFSYNC` (macOS's real "flush the drive's
+/// own write cache" primitive — plain `fsync(2)` only orders data through
+/// the OS page cache, not necessarily onto the platter/flash behind it) is
+/// comparatively expensive (10-100ms+ on a spinning/USB/Thunderbolt drive):
+/// issuing one per file per destination is the single biggest throughput
+/// killer measured on real offload targets (111k flushes for a 55k-file
+/// day). See `CopyPipeline.copyAndVerify` and `CopyEngine.runJob` for where
+/// each case actually issues its flush(es).
+public enum SyncPolicy: String, Sendable, CaseIterable {
+    /// One `F_FULLFSYNC` per destination file, before it's renamed into
+    /// place. Safest option — exactly v1/M4-M7's behavior — for users
+    /// copying onto media they don't trust to report write completion
+    /// honestly, or who need every file provably durable the moment it's
+    /// verified.
+    case perFile
+
+    /// DEFAULT. A cheap, plain `fsync(2)` per destination file (orders that
+    /// file's data out to the drive without waiting for the physical flush)
+    /// plus exactly ONE `F_FULLFSYNC` per destination at the very end of the
+    /// job — after every task has been processed, before ASC-MHL manifests
+    /// are written.
+    ///
+    /// Crash-consistency tradeoff (deliberate, per the milestone): between
+    /// a file's rename and that end-of-job flush, a crash can in principle
+    /// lose that file's just-written bytes even though it's already sitting
+    /// at its final name — `fsync` alone only guarantees the OS has handed
+    /// the data to the drive, not that the drive's own write cache has
+    /// committed it to nonvolatile media. This is an acceptable tradeoff
+    /// because a task is never `.done` until its VERIFY pass re-reads the
+    /// destination file and its hash matches — but that re-read can be
+    /// satisfied out of the OS page cache rather than forcing a trip to the
+    /// physical device, so `.done` under `.perJob` is still a strictly
+    /// weaker durability guarantee than `.perFile`'s "every file's bytes
+    /// provably reached the drive before verify even starts." Crash
+    /// recovery (`CopyEngine.recoverInterruptedJobs`) resets any task still
+    /// `.copying`/`.verifying` to `.pending` regardless of policy; the
+    /// residual risk this tradeoff accepts is narrower — a task that
+    /// reached `.done` this run, whose destination bytes nonetheless never
+    /// made it past a drive's write cache before power loss. That would
+    /// only surface later, on an explicit `.verify`/`.mhlVerify` re-check.
+    case perJob
+
+    /// Close only — no flush of any kind, at any point. For scratch/speed
+    /// runs where durability doesn't matter (e.g. a disposable local test
+    /// copy).
+    case none
+}
+
+/// V2-M8: the two flush primitives `SyncPolicy` can issue against an open
+/// destination file descriptor.
+public enum SyncCall: Sendable, Equatable {
+    /// Plain `fsync(2)`.
+    case fsync
+    /// macOS's `fcntl(fd, F_FULLFSYNC)`.
+    case fullSync
+}
 
 /// Tunables and test hooks for a `CopyEngine`.
 public struct CopyEngineConfig: Sendable {
     /// Read/write chunk size for the streaming copy+hash loop.
     public var chunkSize: Int
 
-    /// How many files a running job copies concurrently. A constant for v1;
-    /// left configurable so M4's queue/throttling work has somewhere to plug in.
+    /// How many files a running job copies concurrently. V2-M8: default
+    /// raised `2` -> `4` (disk-bound; `AppSettings` already lets users tune
+    /// it further).
     public var maxConcurrentFiles: Int
 
     /// V2-M5: how many jobs `CopyEngine`'s driver may run at once, provided
@@ -14,6 +76,28 @@ public struct CopyEngineConfig: Sendable {
     /// with every other currently-running job's. Default `3`. `1` exactly
     /// reproduces v1/M4's strictly-serial queue.
     public var maxConcurrentJobs: Int
+
+    /// V2-M8: which flush policy `CopyPipeline`/`CopyEngine` uses for
+    /// destination writes. Default `.perJob` — see `SyncPolicy` for the
+    /// full tradeoff.
+    public var syncPolicy: SyncPolicy
+
+    /// V2-M8 test hook: the actual `fsync`/`F_FULLFSYNC` call issued against
+    /// a destination file descriptor, per `syncPolicy`. Defaults to really
+    /// issuing the requested syscall; tests substitute a recording closure
+    /// to assert exactly which calls (and how many) each `SyncPolicy` case
+    /// produces, without needing to observe real flush timing.
+    public var syncOperations: @Sendable (Int32, SyncCall) -> Void
+
+    /// V2-M8: when `true`, `CopyEngine`'s parallel-job scheduler ignores a
+    /// candidate job's SOURCE volume when checking disjointness against
+    /// already-running jobs — only destinations still have to be disjoint.
+    /// Lets two jobs reading the same card (or the same source volume more
+    /// generally) run at once, provided their destinations don't overlap.
+    /// Default `false` (a shared source still forces serialization, as in
+    /// every prior milestone) — this is an explicit opt-in for users who
+    /// know their source media can sustain multiple concurrent readers.
+    public var allowSharedSourceParallelJobs: Bool
 
     /// Test hook: called with each destination's final file URL after it has been
     /// renamed into place but before it is re-read for verification. Tests use this
@@ -72,8 +156,16 @@ public struct CopyEngineConfig: Sendable {
 
     public init(
         chunkSize: Int = 8 * 1024 * 1024,
-        maxConcurrentFiles: Int = 2,
+        maxConcurrentFiles: Int = 4,
         maxConcurrentJobs: Int = 3,
+        syncPolicy: SyncPolicy = .perJob,
+        syncOperations: @escaping @Sendable (Int32, SyncCall) -> Void = { fd, call in
+            switch call {
+            case .fsync: _ = fsync(fd)
+            case .fullSync: _ = fcntl(fd, F_FULLFSYNC)
+            }
+        },
+        allowSharedSourceParallelJobs: Bool = false,
         preVerifyHook: (@Sendable (URL) -> Void)? = nil,
         destinationWriteFailureHook: (@Sendable (URL) -> Bool)? = nil,
         volumeIdentityOverride: (@Sendable (String) -> String)? = nil,
@@ -85,6 +177,9 @@ public struct CopyEngineConfig: Sendable {
         self.chunkSize = chunkSize
         self.maxConcurrentFiles = maxConcurrentFiles
         self.maxConcurrentJobs = maxConcurrentJobs
+        self.syncPolicy = syncPolicy
+        self.syncOperations = syncOperations
+        self.allowSharedSourceParallelJobs = allowSharedSourceParallelJobs
         self.preVerifyHook = preVerifyHook
         self.destinationWriteFailureHook = destinationWriteFailureHook
         self.volumeIdentityOverride = volumeIdentityOverride

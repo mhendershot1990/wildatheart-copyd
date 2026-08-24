@@ -1,6 +1,9 @@
 import Foundation
 import GRDB
 import LibraryKit
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// A per-job cooperative stop flag. Set by `CopyEngine.pause`/`cancel`, read from
 /// `CopyPipeline` (via a job-specific `CopyEngineConfig.shouldStop` closure) on
@@ -602,7 +605,17 @@ public actor CopyEngine {
         }
         guard let (job, destinations) = fetched ?? nil else { return [] }
 
-        var result: Set<String> = [volumeKey(uuid: job.sourceVolumeUUID, path: job.sourcePath)]
+        // V2-M8: when `allowSharedSourceParallelJobs` is set, the job's SOURCE
+        // volume is left out of its set entirely — only destinations still have
+        // to be disjoint against every other running job's. This is the whole
+        // mechanism: `launchEligibleJobs` already just does a plain
+        // `isDisjoint(with:)` check against this set, so omitting the source key
+        // here is sufficient to let two jobs sharing a source volume run at once
+        // (their destinations still must not overlap).
+        var result: Set<String> = []
+        if !config.allowSharedSourceParallelJobs {
+            result.insert(volumeKey(uuid: job.sourceVolumeUUID, path: job.sourcePath))
+        }
         for destination in destinations {
             result.insert(volumeKey(uuid: destination.volumeUUID, path: destination.rootPath))
         }
@@ -1079,6 +1092,29 @@ public actor CopyEngine {
                     guard var updated = try CopyDestinationRecord.fetchOne(db, key: destination.id) else { continue }
                     updated.status = ctds.allSatisfy { $0.state == .verified } ? .completed : .failed
                     try updated.update(db)
+                }
+            }
+
+            // V2-M8 `.perJob` sync policy: the ONE `F_FULLFSYNC` per destination
+            // this policy defers from per-file time (see `CopyPipeline`'s EOF
+            // flush, which only issues a cheap plain `fsync` under `.perJob`)
+            // happens here instead — once, at job end, after every task has been
+            // processed but strictly BEFORE any ASC-MHL manifest is written for
+            // this job. Applied to every destination the job actually wrote to
+            // (not only ones that ended up `.completed`): per-destination
+            // independence means even a destination that failed may hold files
+            // that DID verify and need the same durability guarantee. Opening the
+            // destination ROOT directory itself (rather than tracking "the last
+            // file renamed there") is the simplest correct fd to flush —
+            // `F_FULLFSYNC` flushes the underlying device's write cache, not
+            // anything specific to the fd's own file.
+            if jobConfig.syncPolicy == .perJob, jobMode == .offload {
+                for destination in destinations {
+                    let fd = open(destination.rootPath, O_RDONLY)
+                    if fd >= 0 {
+                        jobConfig.syncOperations(fd, .fullSync)
+                        close(fd)
+                    }
                 }
             }
 

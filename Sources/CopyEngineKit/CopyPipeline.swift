@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import LibraryKit
 #if canImport(Darwin)
@@ -173,27 +174,92 @@ enum CopyPipeline {
 
         let hasher = MultiHasher(hashAlgorithms)
         var stoppedDuringCopy = false
+
+        // V2-M8 read-ahead double buffering: a background, one-at-a-time slot
+        // that reads + hashes the NEXT chunk from the source while THIS chunk is
+        // being written out to every destination below. `sourceHandle`/`hasher`
+        // are only ever touched by one caller at a time — either this function
+        // (priming, and every `readAheadGroup.wait()` join point) or the single
+        // outstanding background read — so no locking is needed around either.
+        // `@unchecked Sendable` is safe on the same grounds every other
+        // cross-thread test/coordination helper in this codebase uses it for
+        // (`StopFlag`, `ChunkGate`, etc.): access is externally synchronized,
+        // here via `DispatchGroup.wait()`.
+        final class ReadAheadSlot: @unchecked Sendable {
+            var chunk: Data?
+            var error: Error?
+
+            func fill(from sourceHandle: FileHandle, hasher: MultiHasher, chunkSize: Int) {
+                do {
+                    if let data = try sourceHandle.read(upToCount: chunkSize), !data.isEmpty {
+                        hasher.update(data)
+                        chunk = data
+                    }
+                } catch {
+                    self.error = error
+                }
+            }
+        }
+
         do {
+            let firstSlot = ReadAheadSlot()
+            firstSlot.fill(from: sourceHandle, hasher: hasher, chunkSize: chunkSize)
+            var pending = firstSlot
+
             while true {
                 // Cooperative pause/cancel: `CopyEngine` sets this job's stop flag,
-                // and we notice here — between chunks — rather than mid-write.
+                // and we notice here — between chunks — rather than mid-write. The
+                // chunk in `pending` was already read+hashed (either just above, or
+                // by the previous iteration's background read); stopping here still
+                // guarantees no chunk is EVER written to a destination after a stop
+                // was observed — the extra source-side read/hash work is simply
+                // discarded by the stop-cleanup path below, which never persists
+                // `sourceHashes` for a stopped task.
                 if config.shouldStop() {
                     stoppedDuringCopy = true
                     break
                 }
+                if let error = pending.error { throw error }
+                guard let chunk = pending.chunk else { break }
 
-                guard let chunk = try sourceHandle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                hasher.update(chunk)
+                // Kick off reading + hashing the NEXT chunk on a background queue
+                // while THIS chunk is written to every destination below —
+                // overlapping a slow source read with slow destination writes
+                // (the common case on external media). Joined via `wait()` before
+                // this chunk's `onProgress`/`onChunk` fire, so the background read
+                // is always fully finished — never still in flight — by the time
+                // `onChunk` (which some tests use to block/synchronize) runs.
+                //
+                // A short read (`chunk.count < chunkSize`) on a regular file is a
+                // reliable EOF signal, so there's definitely no next chunk to read
+                // — skip spawning the background hop entirely rather than paying
+                // GCD dispatch overhead just to rediscover EOF a moment later.
+                let nextSlot = ReadAheadSlot()
+                var readAheadGroup: DispatchGroup?
+                if chunk.count == chunkSize {
+                    let group = DispatchGroup()
+                    readAheadGroup = group
+                    group.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        nextSlot.fill(from: sourceHandle, hasher: hasher, chunkSize: chunkSize)
+                        group.leave()
+                    }
+                }
 
-                // A per-destination write failure removes just that destination
-                // from `opened` (deleting its partial) — every other destination
-                // keeps receiving chunks.
-                var stillOpen: [OpenDestination] = []
-                stillOpen.reserveCapacity(opened.count)
-                for o in opened {
+                // V2-M8: write this chunk to every still-open destination
+                // CONCURRENTLY (was serial) whenever there's more than one — with
+                // only one destination there's nothing to parallelize, so a direct
+                // write avoids `concurrentPerform`'s dispatch overhead entirely.
+                // `concurrentPerform` blocks until every iteration finishes; each
+                // iteration only touches its own destination's `FileHandle`/temp
+                // file, and failures are collected into a preallocated per-index
+                // buffer (each iteration writes only its own index, so no locking
+                // is needed) and reconciled below — preserving the exact
+                // per-destination-failure-isolation semantics the serial loop had.
+                if opened.count == 1 {
+                    let o = opened[0]
                     do {
                         try o.handle.write(contentsOf: chunk)
-                        stillOpen.append(o)
                     } catch {
                         try? o.handle.close()
                         try? fm.removeItem(at: o.tempURL)
@@ -204,12 +270,46 @@ enum CopyPipeline {
                                 errorMessage: "write error: \(error)"
                             )
                         )
+                        opened = []
                     }
+                } else if !opened.isEmpty {
+                    var writeErrors = [Error?](repeating: nil, count: opened.count)
+                    writeErrors.withUnsafeMutableBufferPointer { buffer in
+                        DispatchQueue.concurrentPerform(iterations: opened.count) { idx in
+                            do {
+                                try opened[idx].handle.write(contentsOf: chunk)
+                            } catch {
+                                buffer[idx] = error
+                            }
+                        }
+                    }
+
+                    var stillOpen: [OpenDestination] = []
+                    stillOpen.reserveCapacity(opened.count)
+                    for (idx, o) in opened.enumerated() {
+                        if let error = writeErrors[idx] {
+                            try? o.handle.close()
+                            try? fm.removeItem(at: o.tempURL)
+                            earlyFailures.append(
+                                DestinationCopyResult(
+                                    destinationId: o.target.destinationId, rootPath: o.target.rootPath,
+                                    absolutePath: o.finalURL.path, verified: false, hashes: [:],
+                                    errorMessage: "write error: \(error)"
+                                )
+                            )
+                        } else {
+                            stillOpen.append(o)
+                        }
+                    }
+                    opened = stillOpen
                 }
-                opened = stillOpen
+
+                readAheadGroup?.wait()
 
                 onProgress(Int64(chunk.count))
                 config.onChunk?()
+
+                pending = nextSlot
             }
         } catch {
             // A SOURCE read error is still a total failure — without the source
@@ -239,11 +339,25 @@ enum CopyPipeline {
             )
         }
 
-        // EOF: fsync + close every still-open destination, then rename its temp
+        // EOF: flush + close every still-open destination, then rename its temp
         // into place. A rename failure is, again, just that one destination's
         // problem now.
+        //
+        // V2-M8 `syncPolicy`: `.perFile` issues the expensive `F_FULLFSYNC` here,
+        // per file per destination — exactly v1/M4-M7's behavior. `.perJob`
+        // (the default) issues only a cheap, plain `fsync` here; the single
+        // `F_FULLFSYNC` per destination this policy still requires happens once,
+        // at job end, in `CopyEngine.runJob` — not here, since this routine has
+        // no notion of "the job is over." `.none` flushes nothing at all.
         for o in opened {
-            _ = fcntl(o.handle.fileDescriptor, F_FULLFSYNC)
+            switch config.syncPolicy {
+            case .perFile:
+                config.syncOperations(o.handle.fileDescriptor, .fullSync)
+            case .perJob:
+                config.syncOperations(o.handle.fileDescriptor, .fsync)
+            case .none:
+                break
+            }
             try? o.handle.close()
         }
         let sourceHashes = hasher.finalizeHex()
@@ -288,36 +402,71 @@ enum CopyPipeline {
             config.preVerifyHook?(o.finalURL)
         }
 
+        // V2-M8: verify every renamed destination CONCURRENTLY — each call gets
+        // its own `MultiHasher` (already true of `verify`, unchanged) and its own
+        // independent re-read of its own file, so there's no shared mutable state
+        // between iterations. A stop is checked once up front (matching the
+        // previous loop's "between destinations" check for the common case where
+        // nothing is in flight yet) and, same as before, inside each destination's
+        // own `verify` between ITS chunks — if ANY destination's verify reports
+        // `stopped` (its own `shouldStop()` fired mid-read), the whole task is
+        // treated as stopped, exactly as the serial loop did when it broke out
+        // early on the first `outcome.stopped`. `preVerifyHook` already fired for
+        // every destination above, in order, before this loop — unchanged.
         var results: [DestinationCopyResult] = earlyFailures
         var stoppedDuringVerify = false
-        for o in renamed {
-            // Cooperative pause/cancel checked between destinations too, not just
-            // between chunks within one destination's verify read.
+        if !renamed.isEmpty {
+            // Matches the original serial loop's behavior exactly: the stop
+            // check only ever runs (and can only ever fire) when there's at
+            // least one destination to verify — a zero-destination task
+            // (`.index`/`.verify`/`.mhlVerify` modes) never even consulted
+            // `shouldStop()` here, and still doesn't.
             if config.shouldStop() {
                 stoppedDuringVerify = true
-                break
+            } else {
+                typealias VerifyOutcome = (verified: Bool, hashes: [HashAlgorithm: String], errorMessage: String?, stopped: Bool)
+                var verifyOutcomes = [VerifyOutcome?](repeating: nil, count: renamed.count)
+                if renamed.count == 1 {
+                    // Nothing to parallelize with a single destination — skip
+                    // `concurrentPerform`'s dispatch overhead entirely.
+                    let o = renamed[0]
+                    verifyOutcomes[0] = verify(
+                        finalPath: o.finalURL.path, expectedHashes: sourceHashes, hashAlgorithms: hashAlgorithms,
+                        chunkSize: chunkSize, config: config
+                    )
+                } else {
+                    verifyOutcomes.withUnsafeMutableBufferPointer { buffer in
+                        DispatchQueue.concurrentPerform(iterations: renamed.count) { idx in
+                            let o = renamed[idx]
+                            buffer[idx] = verify(
+                                finalPath: o.finalURL.path,
+                                expectedHashes: sourceHashes,
+                                hashAlgorithms: hashAlgorithms,
+                                chunkSize: chunkSize,
+                                config: config
+                            )
+                        }
+                    }
+                }
+
+                if verifyOutcomes.contains(where: { $0?.stopped == true }) {
+                    stoppedDuringVerify = true
+                } else {
+                    for (idx, o) in renamed.enumerated() {
+                        guard let outcome = verifyOutcomes[idx] else { continue }
+                        results.append(
+                            DestinationCopyResult(
+                                destinationId: o.target.destinationId,
+                                rootPath: o.target.rootPath,
+                                absolutePath: o.finalURL.path,
+                                verified: outcome.verified,
+                                hashes: outcome.hashes,
+                                errorMessage: outcome.errorMessage
+                            )
+                        )
+                    }
+                }
             }
-            let outcome = verify(
-                finalPath: o.finalURL.path,
-                expectedHashes: sourceHashes,
-                hashAlgorithms: hashAlgorithms,
-                chunkSize: chunkSize,
-                config: config
-            )
-            if outcome.stopped {
-                stoppedDuringVerify = true
-                break
-            }
-            results.append(
-                DestinationCopyResult(
-                    destinationId: o.target.destinationId,
-                    rootPath: o.target.rootPath,
-                    absolutePath: o.finalURL.path,
-                    verified: outcome.verified,
-                    hashes: outcome.hashes,
-                    errorMessage: outcome.errorMessage
-                )
-            )
         }
 
         if stoppedDuringVerify {

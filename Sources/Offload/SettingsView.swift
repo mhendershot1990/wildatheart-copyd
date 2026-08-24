@@ -48,6 +48,12 @@ struct SettingsView: View {
                     "Jobs running at once: \(settings.maxConcurrentJobs)",
                     value: $settings.maxConcurrentJobs, in: 1...8
                 )
+                Picker("Write safety", selection: $settings.syncPolicy) {
+                    Text("Per-file flush (safest)").tag(SyncPolicy.perFile)
+                    Text("Per-job flush (default)").tag(SyncPolicy.perJob)
+                    Text("No flush").tag(SyncPolicy.none)
+                }
+                Toggle("Allow jobs sharing a source to run in parallel", isOn: $settings.allowSharedSourceParallelJobs)
                 Text("Performance changes take effect the next time a library is opened.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

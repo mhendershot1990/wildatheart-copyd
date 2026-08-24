@@ -260,7 +260,19 @@ final class JobLifecycleTests: XCTestCase {
 
         let bundle = try makeBundle()
         let gate = ChunkGate(triggerAt: 3) // 1st file's 2 calls (copy+1 verify), then 2nd file's copy call.
-        let config = CopyEngineConfig(chunkSize: 256 * 1024, maxConcurrentFiles: 1, onChunk: { gate.onChunk() })
+        // V2-M8: pinned to `.perFile` — this test's single destination and
+        // triggerAt land the gate on file 2's LAST (only) chunk, right before
+        // EOF; under the new default `.perJob` (a cheap `fsync` instead of
+        // `F_FULLFSYNC` per file), that file can finish racing ahead of the
+        // `pause()` `Task` below actually landing its stop flag, since there's
+        // no other destination's work to add margin. `.perFile`'s slower,
+        // real per-file flush is exactly the timing margin this test's
+        // rendezvous already relied on (implicitly, via the pre-M8 default) —
+        // pinning it keeps the test deterministic without changing what it
+        // asserts.
+        let config = CopyEngineConfig(
+            chunkSize: 256 * 1024, maxConcurrentFiles: 1, syncPolicy: .perFile, onChunk: { gate.onChunk() }
+        )
         let engine = CopyEngine(bundle: bundle, config: config)
 
         let jobId = try await engine.createJob(
@@ -347,7 +359,12 @@ final class JobLifecycleTests: XCTestCase {
 
         let bundle = try makeBundle()
         let gate = ChunkGate(triggerAt: 3)
-        let config = CopyEngineConfig(chunkSize: 256 * 1024, maxConcurrentFiles: 1, onChunk: { gate.onChunk() })
+        // V2-M8: pinned to `.perFile` — see the identical note in
+        // `testRecoverInterruptedJobsAfterSimulatedCrash` just above; same
+        // single-destination/triggerAt shape, same timing-margin reason.
+        let config = CopyEngineConfig(
+            chunkSize: 256 * 1024, maxConcurrentFiles: 1, syncPolicy: .perFile, onChunk: { gate.onChunk() }
+        )
         let engine = CopyEngine(bundle: bundle, config: config)
 
         let jobId = try await engine.createJob(
