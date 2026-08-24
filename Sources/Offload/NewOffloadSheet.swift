@@ -32,14 +32,26 @@ struct NewOffloadSheet: View {
     @State private var folderEntries: [FolderPickerEntry] = []
     @State private var isSubmitting = false
     /// V2-M3: which extra algorithms (beyond the always-on `xxh64`) this job
-    /// computes, and how thoroughly it verifies. Hardcoded UI defaults for
-    /// now — a Settings window to change the app-wide default arrives in
-    /// V2-M5; this sheet is the only place to opt into anything beyond
-    /// `xxh64`/`.standard` until then.
+    /// computes, and how thoroughly it verifies. V2-M5: seeded from
+    /// `AppSettings.defaultHashAlgos`/`defaultVerifyMode` on appear, rather
+    /// than a hardcoded default — this sheet remains the only place to
+    /// override them per-job.
     @State private var extraHashAlgos: Set<HashAlgorithm> = []
     @State private var verifyMode: VerifyMode = .standard
+    /// V2-M5: seeded from `AppSettings.defaultMaxRetries`/`defaultPreserveAttributes`.
+    @State private var maxRetries = 1
+    @State private var preserveAttributes: AttributePreservation = .datesPerms
+
+    /// V2-M5: the "Filters" `DisclosureGroup`'s fields — comma-separated glob
+    /// lists, parsed into a `FileFilter` (or `nil`, if every field is at its
+    /// v1-equivalent default) only at submit time.
+    @State private var filtersExpanded = false
+    @State private var includeText = ""
+    @State private var excludeText = ""
+    @State private var skipHidden = true
 
     private let mountedVolumes = Self.loadMountedVolumes()
+    private let settings = AppSettings.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -58,6 +70,7 @@ struct NewOffloadSheet: View {
                 }
 
                 hashOptionsSection
+                filtersSection
 
                 TextField("Label", text: $label)
 
@@ -79,11 +92,24 @@ struct NewOffloadSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 520, height: 520)
-        .onAppear(perform: loadFolderTree)
+        .frame(width: 520, height: 560)
+        .onAppear {
+            loadFolderTree()
+            seedDefaultsFromSettings()
+        }
         .onChange(of: source) {
             if let source { updateLabelIfDefault(newSource: source) }
         }
+    }
+
+    /// V2-M5: pulls this sheet's per-job defaults from `AppSettings`, once,
+    /// on appear — after this, the user is free to override any of them for
+    /// just this job without touching the app-wide default.
+    private func seedDefaultsFromSettings() {
+        extraHashAlgos = settings.defaultHashAlgos
+        verifyMode = settings.defaultVerifyMode
+        maxRetries = settings.defaultMaxRetries
+        preserveAttributes = settings.defaultPreserveAttributes
     }
 
     private var canSubmit: Bool {
@@ -187,6 +213,41 @@ struct NewOffloadSheet: View {
 
     private static let optionalAlgorithms: [HashAlgorithm] = [.xxh3_64, .md5, .sha1, .sha256, .c4]
 
+    // MARK: Filters
+
+    /// V2-M5: collapsed by default (`filtersExpanded` starts `false`) — most
+    /// jobs want every file, so the common case shows nothing extra.
+    private var filtersSection: some View {
+        DisclosureGroup("Filters", isExpanded: $filtersExpanded) {
+            TextField("Include (comma-separated globs)", text: $includeText)
+            TextField("Exclude (comma-separated globs)", text: $excludeText)
+            Toggle("Skip hidden files", isOn: $skipHidden)
+            Text("Globs match a file's path relative to the source, e.g. \"A001/*\" or \"*.tmp\".")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// Parses `includeText`/`excludeText` into glob lists (trimmed,
+    /// comma-separated, empty entries dropped) and builds a `FileFilter` —
+    /// but only if there's actually something non-default to say: empty
+    /// include/exclude AND `skipHidden` still at its own default (`true`)
+    /// means `nil`, so a job with the Filters section left untouched behaves
+    /// exactly like v1 (`FileScanner.scan`'s `filter: nil` case), including
+    /// its no-extra-dotfile-skip semantics.
+    private var parsedFilter: FileFilter? {
+        let include = Self.parseGlobList(includeText)
+        let exclude = Self.parseGlobList(excludeText)
+        guard !include.isEmpty || !exclude.isEmpty || !skipHidden else { return nil }
+        return FileFilter(include: include, exclude: exclude, skipHidden: skipHidden)
+    }
+
+    private static func parseGlobList(_ text: String) -> [String] {
+        text.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
     private func binding(for algo: HashAlgorithm) -> Binding<Bool> {
         Binding(
             get: { extraHashAlgos.contains(algo) },
@@ -288,7 +349,10 @@ struct NewOffloadSheet: View {
                     targetFolderId: targetFolderId,
                     mode: mode,
                     hashAlgos: selectedHashAlgos,
-                    verifyMode: verifyMode
+                    verifyMode: verifyMode,
+                    maxRetries: maxRetries,
+                    preserveAttributes: preserveAttributes,
+                    filter: parsedFilter
                 )
                 try await engine.start(jobId: jobId)
                 model.kickThumbnails()

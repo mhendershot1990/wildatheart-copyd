@@ -9,10 +9,38 @@ public struct CopyEngineConfig: Sendable {
     /// left configurable so M4's queue/throttling work has somewhere to plug in.
     public var maxConcurrentFiles: Int
 
+    /// V2-M5: how many jobs `CopyEngine`'s driver may run at once, provided
+    /// their volume sets (source + every destination) are pairwise disjoint
+    /// with every other currently-running job's. Default `3`. `1` exactly
+    /// reproduces v1/M4's strictly-serial queue.
+    public var maxConcurrentJobs: Int
+
     /// Test hook: called with each destination's final file URL after it has been
     /// renamed into place but before it is re-read for verification. Tests use this
     /// to corrupt a destination file and exercise the verify-failure path.
     public var preVerifyHook: (@Sendable (URL) -> Void)?
+
+    /// V2-M5 test hook: called with a destination's would-be final file URL
+    /// before `CopyPipeline` even attempts to open/create it for a given
+    /// file. Returning `true` forces that one destination to fail as if its
+    /// open/write/rename genuinely failed — the simplest way for a test to
+    /// exercise the per-destination-independence path (one destination
+    /// failing while its siblings continue) deterministically, without
+    /// actually breaking a directory's permissions. `nil` (the default)
+    /// never forces a failure.
+    public var destinationWriteFailureHook: (@Sendable (URL) -> Bool)?
+
+    /// V2-M5 test hook: maps a root path (a job's source, or one of its
+    /// destinations) to a synthetic volume-identity string, overriding
+    /// `CopyEngine`'s real `URLResourceValues`-based volume lookup used to
+    /// decide whether two jobs' volume sets are disjoint. Real temp
+    /// directories in test fixtures all resolve to the same boot-volume
+    /// UUID regardless of path, which would make every job's volume set
+    /// identical and defeat any parallelism test; this hook lets a test
+    /// assign distinct (or, to prove serialization, identical) synthetic
+    /// volume ids per root path instead. `nil` (the default) always uses the
+    /// real lookup.
+    public var volumeIdentityOverride: (@Sendable (String) -> String)?
 
     /// Consulted between chunks (in both the copy loop and the verify loop) so
     /// `CopyEngine.pause`/`cancel` can interrupt an in-progress file cooperatively.
@@ -34,20 +62,36 @@ public struct CopyEngineConfig: Sendable {
     /// path. Never called in `.standard` verify mode.
     public var preSourceReReadHook: (@Sendable (URL) -> Void)?
 
+    /// V2-M5: `AppSettings.operatorName`, plumbed through so `CopyEngine`'s
+    /// ASC-MHL manifest writes (`writeMHLManifests`) can include it as
+    /// `MHLCreatorInfo.operatorName` — `CopyEngineKit` has no direct access
+    /// to `Offload`'s `AppSettings`, so the app passes this value in when it
+    /// builds the engine's config. `nil`/empty omits the element, matching
+    /// `MHLCreatorInfo`'s own default.
+    public var operatorName: String?
+
     public init(
         chunkSize: Int = 8 * 1024 * 1024,
         maxConcurrentFiles: Int = 2,
+        maxConcurrentJobs: Int = 3,
         preVerifyHook: (@Sendable (URL) -> Void)? = nil,
+        destinationWriteFailureHook: (@Sendable (URL) -> Bool)? = nil,
+        volumeIdentityOverride: (@Sendable (String) -> String)? = nil,
         shouldStop: @escaping @Sendable () -> Bool = { false },
         onChunk: (@Sendable () -> Void)? = nil,
-        preSourceReReadHook: (@Sendable (URL) -> Void)? = nil
+        preSourceReReadHook: (@Sendable (URL) -> Void)? = nil,
+        operatorName: String? = nil
     ) {
         self.chunkSize = chunkSize
         self.maxConcurrentFiles = maxConcurrentFiles
+        self.maxConcurrentJobs = maxConcurrentJobs
         self.preVerifyHook = preVerifyHook
+        self.destinationWriteFailureHook = destinationWriteFailureHook
+        self.volumeIdentityOverride = volumeIdentityOverride
         self.shouldStop = shouldStop
         self.onChunk = onChunk
         self.preSourceReReadHook = preSourceReReadHook
+        self.operatorName = operatorName
     }
 }
 

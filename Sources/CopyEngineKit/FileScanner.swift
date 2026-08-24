@@ -46,7 +46,15 @@ public enum FileScanner {
 
     /// Scans `root` recursively and returns every regular file found, sorted
     /// deterministically by `relativePath`.
-    public static func scan(root: URL) throws -> [ScannedFile] {
+    ///
+    /// - Parameter filter: V2-M5, optional. `nil` (the default) is exactly
+    ///   v1 behavior — no include/exclude filtering, and no additional
+    ///   dotfile skip beyond the hard-coded junk list below. A non-`nil`
+    ///   filter additionally: skips dot-prefixed files/directories when
+    ///   `filter.skipHidden` (still on top of, never instead of, the hard
+    ///   junk list, which is unconditional either way), and admits only
+    ///   files that pass `filter.admits(relativePath:)`.
+    public static func scan(root: URL, filter: FileFilter? = nil) throws -> [ScannedFile] {
         let fm = FileManager.default
         let resourceKeys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
 
@@ -72,20 +80,29 @@ public enum FileScanner {
             let name = url.lastPathComponent
             let values = try rawURL.resourceValues(forKeys: Set(resourceKeys))
             let isDirectory = values.isDirectory ?? false
+            // V2-M5: an *additional* dotfile skip, layered on top of the hard
+            // junk list, only when a filter opted into it — see `FileFilter.
+            // skipHidden`'s doc for why `filter == nil` never applies this.
+            let isExtraHiddenSkip = (filter?.skipHidden ?? false) && name.hasPrefix(".")
 
             if isDirectory {
-                if name == skipDirectoryName || skipNames.contains(name) || name.hasPrefix("._") {
+                if name == skipDirectoryName || skipNames.contains(name) || name.hasPrefix("._") || isExtraHiddenSkip {
                     enumerator.skipDescendants()
                 }
                 continue
             }
 
-            if skipNames.contains(name) || name.hasPrefix("._") {
+            if skipNames.contains(name) || name.hasPrefix("._") || isExtraHiddenSkip {
                 continue
             }
 
             let relativeComponents = url.pathComponents.dropFirst(rootComponentCount)
             let relativePath = relativeComponents.joined(separator: "/")
+
+            if let filter, !filter.admits(relativePath: relativePath) {
+                continue
+            }
+
             let ext = url.pathExtension.lowercased()
             let sizeBytes = Int64(values.fileSize ?? 0)
 

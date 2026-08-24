@@ -549,4 +549,144 @@ final class JobLifecycleTests: XCTestCase {
             }
         }
     }
+
+    // MARK: 5. V2-M5 — parallel jobs on disjoint volumes
+
+    /// Rendezvous probe for the three tests below: `onChunk` blocks the
+    /// caller until either a SECOND concurrent caller arrives (proving two
+    /// jobs are genuinely mid-copy at once) or a short timeout elapses
+    /// (proving they never overlapped). `maxConcurrent` records the largest
+    /// number of callers ever blocked here at once.
+    private final class ConcurrencyProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var arrived = 0
+        private(set) var maxConcurrent = 0
+        private let bothArrived = DispatchSemaphore(value: 0)
+
+        func onChunk() {
+            lock.lock()
+            arrived += 1
+            maxConcurrent = max(maxConcurrent, arrived)
+            let isSecondArrival = arrived == 2
+            lock.unlock()
+
+            if isSecondArrival {
+                // Wakes both this caller's own upcoming wait and the first
+                // caller's already-blocked one.
+                bothArrived.signal()
+                bothArrived.signal()
+            }
+            _ = bothArrived.wait(timeout: .now() + 0.5)
+
+            lock.lock()
+            arrived -= 1
+            lock.unlock()
+        }
+    }
+
+    /// Two `.index` jobs (no destinations — the volume set is just each
+    /// job's own source) whose sources are mapped to distinct synthetic
+    /// volume ids via `volumeIdentityOverride` (real temp directories all sit
+    /// on the same boot volume, which would defeat this test if left to the
+    /// real UUID lookup) must be allowed to run at once.
+    func testTwoJobsWithDisjointVolumesRunConcurrently() async throws {
+        let sourceParentA = try makeTempDir()
+        let layoutA = try SmallFixture.makeSingleFile(in: sourceParentA)
+        let sourceParentB = try makeTempDir()
+        let layoutB = try SmallFixture.makeSingleFile(in: sourceParentB)
+
+        let bundle = try makeBundle()
+        let probe = ConcurrencyProbe()
+        let config = CopyEngineConfig(
+            chunkSize: 256 * 1024, maxConcurrentFiles: 1, maxConcurrentJobs: 2,
+            volumeIdentityOverride: { path in path }, // every distinct root path is its own volume
+            onChunk: { probe.onChunk() }
+        )
+        let engine = CopyEngine(bundle: bundle, config: config)
+
+        let jobIdA = try await engine.createJob(
+            source: layoutA.rootURL, destinations: [], label: "A", targetFolderId: LibraryBundle.rootFolderID, mode: .index
+        )
+        let jobIdB = try await engine.createJob(
+            source: layoutB.rootURL, destinations: [], label: "B", targetFolderId: LibraryBundle.rootFolderID, mode: .index
+        )
+
+        try await engine.start(jobId: jobIdA)
+        try await engine.start(jobId: jobIdB)
+
+        let finalState_jobIdA = try await engine.awaitJob(jobId: jobIdA)
+        XCTAssertEqual(finalState_jobIdA, .completed)
+        let finalState_jobIdB = try await engine.awaitJob(jobId: jobIdB)
+        XCTAssertEqual(finalState_jobIdB, .completed)
+        XCTAssertEqual(probe.maxConcurrent, 2, "disjoint volume sets must let both jobs run at once")
+    }
+
+    /// The same two jobs, but `volumeIdentityOverride` maps every root to the
+    /// SAME synthetic volume — they must never run concurrently, even though
+    /// `maxConcurrentJobs` (3) would otherwise allow it.
+    func testTwoJobsSharingAVolumeStaySerialEvenWithRoomToSpare() async throws {
+        let sourceParentA = try makeTempDir()
+        let layoutA = try SmallFixture.makeSingleFile(in: sourceParentA)
+        let sourceParentB = try makeTempDir()
+        let layoutB = try SmallFixture.makeSingleFile(in: sourceParentB)
+
+        let bundle = try makeBundle()
+        let probe = ConcurrencyProbe()
+        let config = CopyEngineConfig(
+            chunkSize: 256 * 1024, maxConcurrentFiles: 1, maxConcurrentJobs: 3,
+            volumeIdentityOverride: { _ in "shared-volume" },
+            onChunk: { probe.onChunk() }
+        )
+        let engine = CopyEngine(bundle: bundle, config: config)
+
+        let jobIdA = try await engine.createJob(
+            source: layoutA.rootURL, destinations: [], label: "A", targetFolderId: LibraryBundle.rootFolderID, mode: .index
+        )
+        let jobIdB = try await engine.createJob(
+            source: layoutB.rootURL, destinations: [], label: "B", targetFolderId: LibraryBundle.rootFolderID, mode: .index
+        )
+
+        try await engine.start(jobId: jobIdA)
+        try await engine.start(jobId: jobIdB)
+
+        let finalState_jobIdA = try await engine.awaitJob(jobId: jobIdA)
+        XCTAssertEqual(finalState_jobIdA, .completed)
+        let finalState_jobIdB = try await engine.awaitJob(jobId: jobIdB)
+        XCTAssertEqual(finalState_jobIdB, .completed)
+        XCTAssertEqual(probe.maxConcurrent, 1, "a shared volume must force serialization regardless of maxConcurrentJobs")
+    }
+
+    /// `maxConcurrentJobs: 1` must exactly reproduce v1/M4's strictly serial
+    /// queue even when the two jobs' volumes ARE disjoint.
+    func testMaxConcurrentJobsOneForcesSerialRegardlessOfDisjointVolumes() async throws {
+        let sourceParentA = try makeTempDir()
+        let layoutA = try SmallFixture.makeSingleFile(in: sourceParentA)
+        let sourceParentB = try makeTempDir()
+        let layoutB = try SmallFixture.makeSingleFile(in: sourceParentB)
+
+        let bundle = try makeBundle()
+        let probe = ConcurrencyProbe()
+        let config = CopyEngineConfig(
+            chunkSize: 256 * 1024, maxConcurrentFiles: 1, maxConcurrentJobs: 1,
+            volumeIdentityOverride: { path in path },
+            onChunk: { probe.onChunk() }
+        )
+        let engine = CopyEngine(bundle: bundle, config: config)
+
+        let jobIdA = try await engine.createJob(
+            source: layoutA.rootURL, destinations: [], label: "A", targetFolderId: LibraryBundle.rootFolderID, mode: .index
+        )
+        let jobIdB = try await engine.createJob(
+            source: layoutB.rootURL, destinations: [], label: "B", targetFolderId: LibraryBundle.rootFolderID, mode: .index
+        )
+
+        try await engine.start(jobId: jobIdA)
+        try await engine.start(jobId: jobIdB)
+
+        let finalState_jobIdA = try await engine.awaitJob(jobId: jobIdA)
+        XCTAssertEqual(finalState_jobIdA, .completed)
+        let finalState_jobIdB = try await engine.awaitJob(jobId: jobIdB)
+        XCTAssertEqual(finalState_jobIdB, .completed)
+        XCTAssertEqual(probe.maxConcurrent, 1, "maxConcurrentJobs: 1 must reproduce v1's strictly serial queue")
+    }
 }

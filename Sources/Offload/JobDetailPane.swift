@@ -181,6 +181,7 @@ private struct JobDetailContent: View {
                         Text(destination.rootPath)
                             .font(.system(.callout, design: .monospaced))
                             .textSelection(.enabled)
+                        DestinationStatusBadge(status: destination.status)
                         Spacer()
                         Button("Reveal MHL") { revealMHL(for: destination) }
                             .controlSize(.small)
@@ -313,11 +314,13 @@ private struct JobDetailContent: View {
             }
             return MHLEntry(relativePath: task.relativePath, sizeBytes: task.sizeBytes, hashes: hashes, hashDate: now)
         }
+        let operatorName = AppSettings.shared.operatorName
         let creator = MHLCreatorInfo(
             toolName: AppInfo.appName,
             toolVersion: MHLWriter.toolVersion,
             hostname: ProcessInfo.processInfo.hostName,
-            creationDate: now
+            creationDate: now,
+            operatorName: operatorName.isEmpty ? nil : operatorName
         )
 
         do {

@@ -161,7 +161,11 @@ final class AppModel {
         self.bundle = bundle
         let queries = LibraryQueries(dbPool: bundle.dbPool)
         self.queries = queries
-        let engine = CopyEngine(bundle: bundle)
+        // V2-M5: chunk size / per-job file concurrency / max concurrent jobs come
+        // from `AppSettings` at the moment the library opens — changing them in
+        // Settings afterward only takes effect on the next open, per that type's
+        // doc (`CopyEngine` has no reconfigure-in-place API).
+        let engine = CopyEngine(bundle: bundle, config: AppSettings.shared.makeCopyEngineConfig())
         self.engine = engine
         let thumbnailService = ThumbnailService(dbPool: bundle.dbPool, thumbnailsURL: bundle.thumbnailsURL)
         self.thumbnailService = thumbnailService

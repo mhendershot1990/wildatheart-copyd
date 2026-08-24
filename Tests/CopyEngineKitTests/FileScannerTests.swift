@@ -52,4 +52,80 @@ final class FileScannerTests: XCTestCase {
         XCTAssertEqual(kindByName["notes.xml"], .sidecar)
         XCTAssertEqual(kindByName["misc.bin"], .other)
     }
+
+    // MARK: V2-M5 — FileFilter
+
+    /// `filter: nil` (the default) must be byte-for-byte v1 behavior: a plain
+    /// dotfile beyond the hard junk list is NOT skipped, matching
+    /// `FileFilter.skipHidden`'s doc — that field only ever takes effect once
+    /// a caller actually opts into a `FileFilter` in the first place.
+    func testNilFilterIsUnchangedV1Behavior() throws {
+        let root = try makeTempDir()
+        try Data("x".utf8).write(to: root.appendingPathComponent("a.mov"))
+        try Data("x".utf8).write(to: root.appendingPathComponent(".hidden.mov"))
+
+        let scanned = try FileScanner.scan(root: root)
+        XCTAssertEqual(
+            Set(scanned.map(\.relativePath)), ["a.mov", ".hidden.mov"],
+            "filter: nil must not skip an ordinary dotfile beyond the hard junk list"
+        )
+    }
+
+    func testExcludeGlobSkipsMatchingFiles() throws {
+        let root = try makeTempDir()
+        try Data("x".utf8).write(to: root.appendingPathComponent("a.mov"))
+        try Data("x".utf8).write(to: root.appendingPathComponent("b.tmp"))
+        try Data("x".utf8).write(to: root.appendingPathComponent("c.tmp"))
+
+        let scanned = try FileScanner.scan(root: root, filter: FileFilter(exclude: ["*.tmp"]))
+        XCTAssertEqual(scanned.map(\.relativePath), ["a.mov"])
+    }
+
+    func testIncludeGlobLimitsToSubtree() throws {
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        let a001 = root.appendingPathComponent("A001", isDirectory: true)
+        let b002 = root.appendingPathComponent("B002", isDirectory: true)
+        try fm.createDirectory(at: a001, withIntermediateDirectories: true)
+        try fm.createDirectory(at: b002, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: a001.appendingPathComponent("clip.mov"))
+        try Data("x".utf8).write(to: b002.appendingPathComponent("clip.mov"))
+
+        let scanned = try FileScanner.scan(root: root, filter: FileFilter(include: ["A001/*"]))
+        XCTAssertEqual(scanned.map(\.relativePath), ["A001/clip.mov"])
+    }
+
+    /// Exclude wins over include when a path happens to match both.
+    func testExcludeWinsOverIncludeOnOverlap() throws {
+        let root = try makeTempDir()
+        try Data("x".utf8).write(to: root.appendingPathComponent("a.mov"))
+        try Data("x".utf8).write(to: root.appendingPathComponent("a.tmp"))
+
+        let filter = FileFilter(include: ["a.*"], exclude: ["*.tmp"])
+        let scanned = try FileScanner.scan(root: root, filter: filter)
+        XCTAssertEqual(scanned.map(\.relativePath), ["a.mov"])
+    }
+
+    /// `skipHidden: true` additionally skips a plain dotfile beyond the hard
+    /// junk list; `skipHidden: false` disables only that additional skip —
+    /// the hard junk list itself (`.DS_Store` etc.) is never affected either
+    /// way.
+    func testSkipHiddenSemantics() throws {
+        let root = try makeTempDir()
+        try Data("x".utf8).write(to: root.appendingPathComponent("a.mov"))
+        try Data("x".utf8).write(to: root.appendingPathComponent(".hidden.mov"))
+        try Data([1, 2, 3]).write(to: root.appendingPathComponent(".DS_Store"))
+
+        let skipping = try FileScanner.scan(root: root, filter: FileFilter(skipHidden: true))
+        XCTAssertEqual(
+            skipping.map(\.relativePath), ["a.mov"],
+            "skipHidden: true must additionally skip a plain dotfile"
+        )
+
+        let notSkipping = try FileScanner.scan(root: root, filter: FileFilter(skipHidden: false))
+        XCTAssertEqual(
+            Set(notSkipping.map(\.relativePath)), ["a.mov", ".hidden.mov"],
+            "skipHidden: false must still never surface the hard junk list (.DS_Store)"
+        )
+    }
 }

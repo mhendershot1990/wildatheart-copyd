@@ -38,15 +38,28 @@ public actor CopyEngine {
     private let bundle: LibraryBundle
     private let config: CopyEngineConfig
 
-    /// Ids of jobs waiting for their turn on the serial queue, in the order `start`
-    /// (or `resume`) was called.
+    /// Ids of jobs waiting for their turn on the queue, in the order `start`
+    /// (or `resume`) was called. V2-M5: no longer strictly one-at-a-time — see
+    /// `launchEligibleJobs` — but still the fairness backbone: a job earlier in
+    /// this list is always considered for launch before any job after it.
     private var queue: [String] = []
 
-    /// The job id currently being driven through `runJob`, if any.
-    private var runningJobId: String?
+    /// V2-M5: ids of every job `driveQueue` is currently driving through
+    /// `runJob` — up to `config.maxConcurrentJobs` at once, provided their
+    /// volume sets are pairwise disjoint. Was a single `runningJobId: String?`
+    /// through M4; every use below is now a set-membership/count check instead.
+    private var runningJobIds: Set<String> = []
 
-    /// `true` while a driver `Task` is actively draining `queue`. Guards against
-    /// starting a second driver when `start` is called while one is already running.
+    /// V2-M5: each currently-running job's volume set (source + every
+    /// destination's volume identity — see `volumeSet(forJobId:)`), cached at
+    /// launch time so `launchEligibleJobs` never needs to re-resolve an
+    /// already-running job's volumes on every scan. Removed when that job
+    /// finishes.
+    private var runningVolumeSets: [String: Set<String>] = [:]
+
+    /// `true` while a driver `Task` is actively draining `queue`/running jobs. Guards
+    /// against starting a second driver when `start` is called while one is already
+    /// running.
     private var isDriving = false
 
     /// Per-job stop flags, present only while that job is actually running.
@@ -80,9 +93,13 @@ public actor CopyEngine {
         targetFolderId: String,
         mode: JobMode,
         hashAlgos: [HashAlgorithm] = [.xxh64],
-        verifyMode: VerifyMode = .standard
+        verifyMode: VerifyMode = .standard,
+        maxRetries: Int = 1,
+        preserveAttributes: AttributePreservation = .datesPerms,
+        filter: FileFilter? = nil,
+        ejectSourceWhenDone: Bool = false
     ) throws -> String {
-        let scanned = try FileScanner.scan(root: source)
+        let scanned = try FileScanner.scan(root: source, filter: filter)
         let detectedClips = ClipDetector.detect(files: scanned)
         // V2-M2: a shallow scan of `source` itself (never the already-scanned
         // file list — `CardDetector` needs directory *names* `FileScanner` may
@@ -187,7 +204,11 @@ public actor CopyEngine {
                 bytesTotal: bytesTotal,
                 filesTotal: filesTotal,
                 hashAlgos: HashAlgoCSV.join(hashAlgos),
-                verifyMode: verifyMode
+                verifyMode: verifyMode,
+                maxRetries: maxRetries,
+                preserveAttributes: preserveAttributes,
+                filterJSON: FileFilterJSON.encode(filter),
+                ejectSourceWhenDone: ejectSourceWhenDone
             ).insert(db)
 
             var destinationIds: [String] = []
@@ -463,14 +484,15 @@ public actor CopyEngine {
         return initialThumbStateByMediaKind(for: scannedFile.mediaKind)
     }
 
-    // MARK: - Serial queue
+    // MARK: - Queue / parallel scheduling
 
     /// Enqueues `jobId` to run and returns immediately — it does not wait for the
-    /// job to reach any particular state. Jobs run strictly one at a time, in the
-    /// order `start`/`resume` was called for them: this one runs as soon as it's
-    /// next in line, or immediately if the queue is empty. Throws `.jobNotFound` if
-    /// no such job exists; otherwise never waits on the job itself, only on the
-    /// (fast) existence check.
+    /// job to reach any particular state. Jobs are considered strictly in the order
+    /// `start`/`resume` was called for them (see `launchEligibleJobs`), and this one
+    /// runs as soon as it's eligible — immediately, if the queue was empty and
+    /// nothing currently running conflicts with it. Throws `.jobNotFound` if no such
+    /// job exists; otherwise never waits on the job itself, only on the (fast)
+    /// existence check.
     public func start(jobId: String) async throws {
         let exists = try await bundle.dbPool.read { db in
             try CopyJobRecord.filter(Column("id") == jobId).fetchCount(db) > 0
@@ -487,16 +509,122 @@ public actor CopyEngine {
         Task { await self.driveQueue() }
     }
 
-    /// Runs every queued job to completion (or pause/cancel), one at a time, in FIFO
-    /// order, until the queue is empty.
+    /// V2-M5: drives the queue until both it and `runningJobIds` are empty,
+    /// launching every eligible job it can on each pass (see
+    /// `launchEligibleJobs`) and briefly polling between passes otherwise — the
+    /// same lightweight poll-based coordination `awaitJob`/`waitUntilIdle`
+    /// already use elsewhere in this actor, rather than a continuation registry
+    /// that would need to fire on every job's every possible exit path AND on
+    /// every new `start`/`resume` call.
     private func driveQueue() async {
-        while !queue.isEmpty {
-            let jobId = queue.removeFirst()
-            runningJobId = jobId
-            await runJob(jobId: jobId)
-            runningJobId = nil
+        while true {
+            let launchedAny = await launchEligibleJobs()
+            if queue.isEmpty, runningJobIds.isEmpty {
+                break
+            }
+            if !launchedAny {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
         }
         isDriving = false
+    }
+
+    /// Scans `queue` front-to-back once, launching (removing from `queue`, adding
+    /// to `runningJobIds`, and spawning its `runJob`) every job whose volume set is
+    /// disjoint from every already-running job's — including any launched earlier
+    /// in this very scan — until either the queue is exhausted or
+    /// `config.maxConcurrentJobs` jobs are running. Returns whether anything was
+    /// launched.
+    ///
+    /// Fairness note (deliberate, per the milestone): a job that conflicts with
+    /// something already running is left in place in `queue`, at its original
+    /// position — it is never skipped past permanently. But a LATER, non-conflicting
+    /// job in the queue may still launch ahead of it on this same scan: queue order
+    /// is "first eligible wins its turn", not "no job may start before an earlier
+    /// one has".
+    private func launchEligibleJobs() async -> Bool {
+        var launchedAny = false
+        var index = 0
+        while index < queue.count {
+            guard runningJobIds.count < max(1, config.maxConcurrentJobs) else { break }
+            let jobId = queue[index]
+            let candidateVolumes = await volumeSet(forJobId: jobId)
+
+            // `await` above yields the actor — e.g. a concurrent `pause`/`cancel` on
+            // a still-`.scheduled` job removes it from `queue` directly (see
+            // `requestStop`'s `.wasScheduled` branch). Re-validate that `jobId` is
+            // still sitting at `index` before touching the array; if the queue
+            // shifted out from under this scan, just retry this same index next
+            // iteration rather than risk removing/launching the wrong job.
+            guard index < queue.count, queue[index] == jobId else { continue }
+
+            let conflicts = runningVolumeSets.values.contains { !$0.isDisjoint(with: candidateVolumes) }
+            guard !conflicts else {
+                index += 1
+                continue
+            }
+
+            queue.remove(at: index)
+            runningJobIds.insert(jobId)
+            runningVolumeSets[jobId] = candidateVolumes
+            launchedAny = true
+            Task {
+                await self.runJob(jobId: jobId)
+                await self.finishRunning(jobId: jobId)
+            }
+            // Item at `index` was removed, so the next candidate has shifted down
+            // to `index` already — don't advance.
+        }
+        return launchedAny
+    }
+
+    /// Called once `runJob` has fully returned for `jobId` (its final DB write
+    /// included) — releases it from `runningJobIds`/`runningVolumeSets` so
+    /// `launchEligibleJobs` can consider whatever's next in `queue` against a
+    /// volume set that no longer includes this job's.
+    private func finishRunning(jobId: String) {
+        runningJobIds.remove(jobId)
+        runningVolumeSets[jobId] = nil
+    }
+
+    /// V2-M5: `jobId`'s volume set — its source's volume identity plus every one
+    /// of its destinations' — used to decide whether it may run concurrently with
+    /// whatever else is currently running. Reads the already-persisted
+    /// `sourceVolumeUUID`/`volumeUUID` columns (resolved once, at `createJob` time)
+    /// rather than re-resolving `URLResourceValues` live. `[]` if the job no longer
+    /// exists (defensive; shouldn't happen for anything still in `queue`).
+    private func volumeSet(forJobId jobId: String) async -> Set<String> {
+        let dbPool = bundle.dbPool
+        let fetched = try? await dbPool.read { db -> (CopyJobRecord, [CopyDestinationRecord])? in
+            guard let job = try CopyJobRecord.fetchOne(db, key: jobId) else { return nil }
+            let destinations = try CopyDestinationRecord.filter(Column("jobId") == jobId).fetchAll(db)
+            return (job, destinations)
+        }
+        guard let (job, destinations) = fetched ?? nil else { return [] }
+
+        var result: Set<String> = [volumeKey(uuid: job.sourceVolumeUUID, path: job.sourcePath)]
+        for destination in destinations {
+            result.insert(volumeKey(uuid: destination.volumeUUID, path: destination.rootPath))
+        }
+        return result
+    }
+
+    /// A root's volume-identity key for disjointness comparisons: the test-only
+    /// `config.volumeIdentityOverride` if one is set (always wins — real fixtures
+    /// under a single boot volume would otherwise never look disjoint, defeating
+    /// any parallelism test), else the real, already-persisted volume UUID if one
+    /// resolved at job-creation time, else the root path itself as a last resort
+    /// (two jobs sharing a volume with no resolvable UUID are still correctly
+    /// treated as conflicting, since they'd share the same path-derived key only if
+    /// the path is literally the same root).
+    private func volumeKey(uuid: String?, path: String) -> String {
+        if let override = config.volumeIdentityOverride {
+            return override(path)
+        }
+        if let uuid {
+            return "uuid:\(uuid)"
+        }
+        return "path:\(path)"
     }
 
     // MARK: - Pause / resume / cancel
@@ -593,8 +721,14 @@ public actor CopyEngine {
     /// ambiguity — `driveQueue` clears it only once `runJob` (including its final
     /// write) has completely finished, whatever state it landed on — so this now
     /// polls that instead, which is simpler besides (no DB round-trip per poll).
+    ///
+    /// V2-M5: `runningJobId` became `runningJobIds: Set<String>` (multiple jobs may
+    /// now run at once) — this is simply a membership check instead of an equality
+    /// check, same polling otherwise; `finishRunning` removes `jobId` from the set
+    /// only once its `runJob` call has fully returned, so the "no such ambiguity"
+    /// reasoning above still holds per-job.
     private func waitUntilNoLongerActive(jobId: String) async {
-        while runningJobId == jobId {
+        while runningJobIds.contains(jobId) {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
     }
@@ -623,17 +757,8 @@ public actor CopyEngine {
                 .filter(Column("jobId") == jobId)
                 .filter(Column("state") == TaskState.failed.rawValue)
                 .fetchAll(db)
-            for var task in failedTasks {
-                task.state = .pending
-                task.attempt += 1
-                task.errorMessage = nil
-                try task.update(db)
-                let ctds = try CopyTaskDestinationRecord.filter(Column("taskId") == task.id).fetchAll(db)
-                for var ctd in ctds {
-                    ctd.state = .pending
-                    ctd.destXXH64 = nil
-                    try ctd.update(db)
-                }
+            for task in failedTasks {
+                _ = try Self.resetFailedTaskForRetry(task, in: db)
             }
 
             job.state = .scheduled
@@ -742,9 +867,9 @@ public actor CopyEngine {
         }
     }
 
-    /// Waits until the engine's serial queue is empty and no job is running.
+    /// Waits until the engine's queue is empty and no job is running.
     public func waitUntilIdle() async {
-        while isDriving || runningJobId != nil || !queue.isEmpty {
+        while isDriving || !runningJobIds.isEmpty || !queue.isEmpty {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
     }
@@ -755,9 +880,16 @@ public actor CopyEngine {
     /// out immediately, as a no-op, if it isn't still `.scheduled` — e.g. it was
     /// cancelled while merely queued), processes every `.pending` task (bounded to
     /// `config.maxConcurrentFiles` concurrent files, stopping short of starting a new
-    /// one once a stop is requested), then writes the final state: `.paused`/
-    /// `.cancelled` if `pause`/`cancel` requested a stop, else `.completed` if every
-    /// task ended `.done`, else `.failed` with an `errorSummary`.
+    /// one once a stop is requested); V2-M5: if any task is left `.failed` and
+    /// `job.maxRetries` allows another attempt, resets exactly those tasks (and all
+    /// of their destinations, including any that already failed) to `.pending` and
+    /// runs another pass, repeating until either no failures remain, retries are
+    /// exhausted, or a stop is requested. Then writes the final state: `.paused`/
+    /// `.cancelled`/`.suspended` if a stop was requested, else `.completed` if every
+    /// task ended `.done`, else `.failed` with an `errorSummary` — and, only once the
+    /// job has actually finished the run (`.completed` or `.failed`, never on a
+    /// stop), settles each `copyDestination.status` and writes MHL manifests at
+    /// every destination that ended up `.completed`.
     private func runJob(jobId: String) async {
         let dbPool = bundle.dbPool
 
@@ -779,58 +911,95 @@ public actor CopyEngine {
         var jobConfig = self.config
         jobConfig.shouldStop = { [flag] in flag.isSet() }
 
-        // V2-M3: every job's `hashAlgos`/`verifyMode`/`mode` decides how its
-        // tasks are hashed/verified and which per-task routine drives them.
+        // V2-M3/M5: every job's `hashAlgos`/`verifyMode`/`mode`/`maxRetries`/
+        // `preserveAttributes` decides how its tasks are hashed/verified/retried
+        // and which per-task routine drives them.
         let jobForRun: CopyJobRecord? = (try? await dbPool.read { db in try CopyJobRecord.fetchOne(db, key: jobId) }) ?? nil
         let jobMode = jobForRun?.mode ?? .offload
         let hashAlgorithms = jobForRun.map { HashAlgoCSV.parse($0.hashAlgos) } ?? [.xxh64]
         let verifyMode = jobForRun?.verifyMode ?? .standard
+        let maxRetries = max(1, jobForRun?.maxRetries ?? 1)
+        let preserveAttributes = jobForRun?.preserveAttributes ?? .datesPerms
 
-        let tasks = (try? await dbPool.read { db in
-            try CopyTaskRecord
-                .filter(Column("jobId") == jobId)
-                .filter(Column("state") == TaskState.pending.rawValue)
-                .order(Column("id"))
-                .fetchAll(db)
-        }) ?? []
         let destinations = (try? await dbPool.read { db in
             try CopyDestinationRecord.filter(Column("jobId") == jobId).fetchAll(db)
         }) ?? []
 
         let tracker = ProgressTracker(dbPool: dbPool, jobId: jobId)
 
-        await withTaskGroup(of: Void.self) { group in
-            var iterator = tasks.makeIterator()
-            var inFlight = 0
+        /// Runs one pass over exactly `passTasks`, bounded to
+        /// `config.maxConcurrentFiles` concurrent files, dispatching each to the
+        /// routine its job `mode` calls for. Shared by the initial pass and every
+        /// retry pass below.
+        func runPass(_ passTasks: [CopyTaskRecord]) async {
+            await withTaskGroup(of: Void.self) { group in
+                var iterator = passTasks.makeIterator()
+                var inFlight = 0
 
-            func startNext() {
-                guard !flag.isSet(), let task = iterator.next() else { return }
-                inFlight += 1
-                group.addTask {
-                    switch jobMode {
-                    case .verify:
-                        Self.runVerifyTask(
-                            task, dbPool: dbPool, config: jobConfig, hashAlgorithms: hashAlgorithms, tracker: tracker
-                        )
-                    case .mhlVerify:
-                        Self.runMHLVerifyTask(task, dbPool: dbPool, config: jobConfig, tracker: tracker)
-                    case .offload, .index:
-                        Self.runTask(
-                            task, destinations: destinations, dbPool: dbPool, config: jobConfig,
-                            hashAlgorithms: hashAlgorithms, verifyMode: verifyMode, tracker: tracker
-                        )
+                func startNext() {
+                    guard !flag.isSet(), let task = iterator.next() else { return }
+                    inFlight += 1
+                    group.addTask {
+                        switch jobMode {
+                        case .verify:
+                            Self.runVerifyTask(
+                                task, dbPool: dbPool, config: jobConfig, hashAlgorithms: hashAlgorithms, tracker: tracker
+                            )
+                        case .mhlVerify:
+                            Self.runMHLVerifyTask(task, dbPool: dbPool, config: jobConfig, tracker: tracker)
+                        case .offload, .index:
+                            Self.runTask(
+                                task, destinations: destinations, dbPool: dbPool, config: jobConfig,
+                                hashAlgorithms: hashAlgorithms, verifyMode: verifyMode,
+                                preserveAttributes: preserveAttributes, tracker: tracker
+                            )
+                        }
                     }
                 }
-            }
 
-            for _ in 0..<max(1, jobConfig.maxConcurrentFiles) {
-                startNext()
+                for _ in 0..<max(1, jobConfig.maxConcurrentFiles) {
+                    startNext()
+                }
+                while inFlight > 0 {
+                    await group.next()
+                    inFlight -= 1
+                    startNext()
+                }
             }
-            while inFlight > 0 {
-                await group.next()
-                inFlight -= 1
-                startNext()
-            }
+        }
+
+        let initialTasks = (try? await dbPool.read { db in
+            try CopyTaskRecord
+                .filter(Column("jobId") == jobId)
+                .filter(Column("state") == TaskState.pending.rawValue)
+                .order(Column("id"))
+                .fetchAll(db)
+        }) ?? []
+        await runPass(initialTasks)
+
+        // V2-M5 retry policy: after the first pass, while tasks remain `.failed`
+        // and `maxRetries` allows another attempt, reset exactly those tasks — and
+        // ALL of their destinations, including ones that already failed, per the
+        // milestone's "simplest correct" retry shape — back to `.pending`, bump
+        // each task's `attempt`, and run another pass. Stops early the moment no
+        // failures remain, and respects a cooperative stop between passes (checked
+        // before resetting anything, so a stop never gets "undone" by a retry).
+        var attemptsUsed = 1
+        while !flag.isSet(), attemptsUsed < maxRetries {
+            let failedTasks = (try? await dbPool.read { db in
+                try CopyTaskRecord
+                    .filter(Column("jobId") == jobId)
+                    .filter(Column("state") == TaskState.failed.rawValue)
+                    .order(Column("id"))
+                    .fetchAll(db)
+            }) ?? []
+            guard !failedTasks.isEmpty else { break }
+
+            let resetTasks = (try? await dbPool.write { db in
+                try failedTasks.map { try Self.resetFailedTaskForRetry($0, in: db) }
+            }) ?? []
+            attemptsUsed += 1
+            await runPass(resetTasks)
         }
 
         let stopTarget = pendingStopTarget[jobId]
@@ -863,30 +1032,68 @@ public actor CopyEngine {
             try job.update(db)
         }
 
-        // ASC-MHL manifest writing happens strictly after the job row above is
-        // already committed as `.completed` — the copy itself is the source of
-        // truth; the manifest is best-effort metadata layered on top. Re-fetching
-        // here (rather than branching on `stopTarget`/`failedCount` directly) keeps
-        // this in sync with whatever `runJob` actually wrote, including the
-        // `.offload`-only restriction.
-        let finishedJob = try? await dbPool.read { db in try CopyJobRecord.fetchOne(db, key: jobId) }
-        if let finishedJob, finishedJob.state == .completed, finishedJob.mode == .offload {
-            await Self.writeMHLManifests(jobId: jobId, doneTasks: doneTasks, destinations: destinations, dbPool: dbPool)
+        // V2-M5: `copyDestination.status` is only ever settled once the job has
+        // actually finished the run — `.completed` or `.failed` — never for a job
+        // that landed on `.paused`/`.cancelled`/`.suspended` via `stopTarget`, whose
+        // destinations stay `.pending` until it's resumed (or cancelled for good).
+        // ASC-MHL manifest writing happens strictly after that settling, at every
+        // destination that ended up `.completed` — using only ITS OWN verified
+        // tasks, so a destination that partially failed never gets a manifest
+        // entry for a file it doesn't actually have. Re-fetching the job here
+        // (rather than branching on `stopTarget`/`failedCount` directly) keeps this
+        // in sync with whatever was actually written above.
+        if stopTarget == nil {
+            try? await dbPool.write { db in
+                for destination in destinations {
+                    let ctds = try CopyTaskDestinationRecord
+                        .filter(Column("destinationId") == destination.id)
+                        .fetchAll(db)
+                    guard var updated = try CopyDestinationRecord.fetchOne(db, key: destination.id) else { continue }
+                    updated.status = ctds.allSatisfy { $0.state == .verified } ? .completed : .failed
+                    try updated.update(db)
+                }
+            }
+
+            let finishedJob = try? await dbPool.read { db in try CopyJobRecord.fetchOne(db, key: jobId) }
+            if let finishedJob, finishedJob.mode == .offload {
+                let completedDestinations = (try? await dbPool.read { db in
+                    try CopyDestinationRecord
+                        .filter(Column("jobId") == jobId)
+                        .filter(Column("status") == DestinationStatus.completed.rawValue)
+                        .fetchAll(db)
+                }) ?? []
+                await Self.writeMHLManifests(
+                    jobId: jobId, destinations: completedDestinations, operatorName: jobConfig.operatorName, dbPool: dbPool
+                )
+            }
         }
     }
 
     // MARK: - ASC-MHL manifest writing
 
-    /// Best-effort ASC-MHL generation manifest write, once per destination root, for
-    /// a job that just landed on `.completed` in offload mode. A write failure at a
-    /// given root must not flip the job back out of `.completed` (the copy already
-    /// succeeded and was verified) — instead it's appended to `errorSummary` as a
-    /// note. Simplest choice for M5: a plain string append rather than a structured
-    /// per-root error list, since `errorSummary` is already a free-text column.
+    /// Best-effort ASC-MHL generation manifest write, once per `.completed`
+    /// destination, for a job that just finished the run (`.completed` OR
+    /// `.failed`) in offload mode — V2-M5 widens this from "only a wholly
+    /// `.completed` job" to "every destination that itself came through clean,
+    /// even inside an otherwise-`.failed` job", per per-destination independence.
+    /// Each destination's manifest is built from ONLY that destination's own
+    /// verified `copyTaskDestination` rows (never a job-wide `doneTasks` list),
+    /// so a destination that partially failed — and so was never passed in here
+    /// in the first place, since only `.completed` destinations are — never gets
+    /// a manifest entry for a file it doesn't actually have.
+    ///
+    /// A write failure at a given root must not flip that destination — or the
+    /// job — back out of whatever it already settled on (the copy already
+    /// succeeded and was verified there) — instead it's appended to
+    /// `errorSummary` as a note. Simplest choice for M5: a plain string append
+    /// rather than a structured per-root error list, since `errorSummary` is
+    /// already a free-text column; appended onto whatever the job's normal
+    /// settling already wrote there (e.g. a `.failed` job's "N of M files
+    /// failed") rather than overwriting it.
     private static func writeMHLManifests(
         jobId: String,
-        doneTasks: [CopyTaskRecord],
         destinations: [CopyDestinationRecord],
+        operatorName: String?,
         dbPool: DatabasePool
     ) async {
         guard !destinations.isEmpty else { return }
@@ -896,25 +1103,33 @@ public actor CopyEngine {
             toolName: AppInfo.appName,
             toolVersion: MHLWriter.toolVersion,
             hostname: ProcessInfo.processInfo.hostName,
-            creationDate: now
+            creationDate: now,
+            operatorName: operatorName
         )
-        // Simplest choice for M5: `hashDate` is the manifest-write time for every
-        // entry, since `CopyTaskRecord` doesn't carry its own per-task hash
-        // timestamp (only `FileRecord.hashedAt` does, and tasks/files are a
-        // many-to-... actually one-to-one here, but re-fetching each file just for
-        // this timestamp isn't worth it for a metadata-only manifest).
-        //
-        // V2-M4: every algorithm the job actually computed (`task.extraHashes`,
-        // plus the always-present `sourceXXH64`) goes into the manifest now, not
-        // just `xxh64` — `MHLWriter` emits one element per entry per algorithm.
-        let entries = doneTasks.map { task in
-            var hashes = ExtraHashesJSON.decode(task.extraHashes)
-            hashes[.xxh64] = task.sourceXXH64 ?? ""
-            return MHLEntry(relativePath: task.relativePath, sizeBytes: task.sizeBytes, hashes: hashes, hashDate: now)
-        }
 
         var failureNotes: [String] = []
         for destination in destinations {
+            // Simplest choice for M5: `hashDate` is the manifest-write time for
+            // every entry, since `CopyTaskRecord` doesn't carry its own per-task
+            // hash timestamp. Every algorithm the job actually computed
+            // (`task.extraHashes`, plus the always-present `sourceXXH64`) goes
+            // into the manifest — `MHLWriter` emits one element per entry per
+            // algorithm.
+            let entries = (try? await dbPool.read { db -> [MHLEntry] in
+                let verifiedTaskIds = try CopyTaskDestinationRecord
+                    .filter(Column("destinationId") == destination.id)
+                    .filter(Column("state") == TaskDestinationState.verified.rawValue)
+                    .select(Column("taskId"), as: String.self)
+                    .fetchAll(db)
+                guard !verifiedTaskIds.isEmpty else { return [] }
+                let tasks = try CopyTaskRecord.filter(verifiedTaskIds.contains(Column("id"))).fetchAll(db)
+                return tasks.map { task in
+                    var hashes = ExtraHashesJSON.decode(task.extraHashes)
+                    hashes[.xxh64] = task.sourceXXH64 ?? ""
+                    return MHLEntry(relativePath: task.relativePath, sizeBytes: task.sizeBytes, hashes: hashes, hashDate: now)
+                }
+            }) ?? []
+
             do {
                 _ = try MHLWriter.writeGeneration(
                     destinationRoot: URL(fileURLWithPath: destination.rootPath),
@@ -927,12 +1142,63 @@ public actor CopyEngine {
         }
 
         guard !failureNotes.isEmpty else { return }
-        let note = "completed; " + failureNotes.joined(separator: "; ")
+        let note = failureNotes.joined(separator: "; ")
         try? await dbPool.write { db in
             guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else { return }
-            job.errorSummary = note
+            if let existing = job.errorSummary, !existing.isEmpty {
+                job.errorSummary = existing + "; " + note
+            } else {
+                job.errorSummary = note
+            }
             try job.update(db)
         }
+    }
+
+    // MARK: - Shared failed-task-reset (resume + V2-M5 automatic retry)
+
+    /// Resets one `.failed` task to `.pending` for a redo — bumping `attempt`,
+    /// clearing `errorMessage`, and resetting every one of its
+    /// `copyTaskDestination` rows to `.pending` — shared by `resume` and
+    /// `runJob`'s V2-M5 automatic retry loop. Per the milestone's "simplest
+    /// correct" retry shape, EVERY destination is reset and redone, including
+    /// one that already verified in a previous attempt (per-destination
+    /// independence means a `.failed` task can have some destinations that
+    /// already succeeded).
+    ///
+    /// That in turn means a previous attempt may have already written a
+    /// `fileInstance` row for a destination this reset is about to recopy —
+    /// left alone, the redo would insert a second row for the same file at the
+    /// same destination path once it re-verifies. This deletes any such
+    /// stale row up front so a retried task never leaves duplicate
+    /// `fileInstance` rows behind. Must be called from inside a `dbPool.write`
+    /// transaction (it takes the already-open `Database`, not the pool).
+    private static func resetFailedTaskForRetry(_ task: CopyTaskRecord, in db: Database) throws -> CopyTaskRecord {
+        var task = task
+        task.state = .pending
+        task.attempt += 1
+        task.errorMessage = nil
+        try task.update(db)
+
+        let ctds = try CopyTaskDestinationRecord.filter(Column("taskId") == task.id).fetchAll(db)
+        for var ctd in ctds {
+            ctd.state = .pending
+            ctd.destXXH64 = nil
+            try ctd.update(db)
+        }
+
+        if let fileId = task.fileId {
+            for ctd in ctds {
+                guard let destination = try CopyDestinationRecord.fetchOne(db, key: ctd.destinationId) else { continue }
+                let absolutePath = URL(fileURLWithPath: destination.rootPath)
+                    .appendingPathComponent(task.relativePath).path
+                _ = try FileInstanceRecord
+                    .filter(Column("fileId") == fileId)
+                    .filter(Column("absolutePath") == absolutePath)
+                    .deleteAll(db)
+            }
+        }
+
+        return task
     }
 
     // MARK: - Per-task orchestration (runs off the actor, concurrently)
@@ -949,6 +1215,7 @@ public actor CopyEngine {
         config: CopyEngineConfig,
         hashAlgorithms: [HashAlgorithm],
         verifyMode: VerifyMode,
+        preserveAttributes: AttributePreservation,
         tracker: ProgressTracker
     ) {
         // 1. DB write BEFORE acting.
@@ -965,6 +1232,7 @@ public actor CopyEngine {
             destinations: targets,
             hashAlgorithms: hashAlgorithms,
             verifyMode: verifyMode,
+            preserveAttributes: preserveAttributes,
             config: config,
             onProgress: { tracker.addBytes($0) }
         )
@@ -994,6 +1262,11 @@ public actor CopyEngine {
 
         defer { tracker.fileCompleted() }
 
+        // V2-M5: `writeFailure` is now only ever a whole-task failure — the SOURCE
+        // itself couldn't be opened or read. Any destination-specific open/write/
+        // rename problem instead shows up as a `!verified` entry in
+        // `outcome.destinationResults` below, so its siblings aren't dragged down
+        // with it.
         if let writeFailure = outcome.writeFailure {
             try? dbPool.write { db in
                 guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
@@ -1032,8 +1305,19 @@ public actor CopyEngine {
             }
 
             guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
+            // V2-M5: per-destination independence — the TASK is only `.done` once
+            // every one of its destinations verified (unchanged rule), but a
+            // sibling destination failing (open/write/rename OR verify-mismatch)
+            // never erases what a surviving destination actually accomplished
+            // below (its `fileInstance` row still gets written).
             if success {
                 t.state = .done
+                if !outcome.attributeNotes.isEmpty {
+                    // Non-fatal: informational only, never turns a successful task
+                    // into a failed one. Simplest place to surface it, since
+                    // `copyTask` has no dedicated notes column.
+                    t.errorMessage = outcome.attributeNotes.joined(separator: "; ")
+                }
             } else if let paranoidMismatch = outcome.paranoidMismatch {
                 t.state = .failed
                 t.errorMessage = paranoidMismatch
@@ -1045,13 +1329,27 @@ public actor CopyEngine {
             }
             try t.update(db)
 
-            // Only a fully-verified, non-paranoid-mismatched task creates
-            // fileInstance rows / updates the file's hash — a partially-failed
-            // task is a task-level failure, full stop, even if some of its
-            // destinations did verify.
-            if success, let fileId = t.fileId {
+            // V2-M5: `fileInstance` rows are written per VERIFIED destination
+            // regardless of whether a SIBLING destination failed — only a
+            // destination that itself didn't verify gets no row. `file.xxh64`/
+            // `hashedAt`/`fileHash` rows, meanwhile, describe the SOURCE file's
+            // content and so are written independent of any destination's
+            // outcome — even a task that ends up `.failed` on a destination
+            // mismatch still leaves an accurate source hash on file.
+            //
+            // EXCEPT when `paranoidMismatch` is set: that specifically means the
+            // SOURCE itself was caught having changed (or been misread) between
+            // the two paranoid passes, so `outcome.sourceHash` no longer reliably
+            // describes "the file" at all, and nothing here — no destination's
+            // "verified" claim, no recorded source hash — can be trusted enough
+            // to persist. This is the one case where a destination's own
+            // successful byte-for-byte verification (against a since-suspect
+            // source hash) is NOT the same kind of independence the milestone
+            // calls for between MULTIPLE destinations — it's the whole
+            // source that's in question, not one destination among several.
+            if let fileId = t.fileId, outcome.paranoidMismatch == nil {
                 let now = Date()
-                for result in outcome.destinationResults {
+                for result in outcome.destinationResults where result.verified {
                     try FileInstanceRecord(
                         id: UUID().uuidString,
                         fileId: fileId,

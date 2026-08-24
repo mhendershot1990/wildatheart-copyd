@@ -272,6 +272,82 @@ enum Migrations {
             }
         }
 
+        // V2-M5: copy-engine "pro behaviors" + Settings.
+        //
+        // - `copyJob` gains four columns. `maxRetries`/`filterJSON`/
+        //   `ejectSourceWhenDone` need no CHECK, but `preserveAttributes`
+        //   does — and SQLite still has no `ALTER ... ADD COLUMN ... CHECK`,
+        //   so once ANY new column needs one, the whole table gets the
+        //   standard create-copy-drop-rename rebuild (same technique as
+        //   "v4"'s `copyJob` rebuild) rather than splitting into a rebuild
+        //   for one column plus plain ADD COLUMNs for the other three —
+        //   simplest to reason about as a single new shape.
+        // - `copyDestination.status` is a brand new NOT NULL CHECK'd column
+        //   with no pre-existing data to preserve beyond the row's other
+        //   columns, so it gets the same rebuild treatment.
+        // Never touches "v1"-"v4" above.
+        migrator.registerMigration("v5") { db in
+            try db.create(table: "copyJob_new") { t in
+                t.column("id", .text).primaryKey()
+                t.column("createdAt", .datetime).notNull()
+                t.column("label", .text).notNull()
+                t.column("state", .text).notNull().check { [
+                    "scheduled", "running", "paused", "suspended", "cancelled", "failed", "completed",
+                ].contains($0) }
+                t.column("mode", .text).notNull()
+                    .check { ["offload", "index", "verify", "mhlVerify"].contains($0) }
+                t.column("sourcePath", .text).notNull()
+                t.column("sourceVolumeUUID", .text)
+                t.column("assetId", .text).references(AssetRecord.databaseTableName)
+                t.column("bytesTotal", .integer).notNull().defaults(to: 0)
+                t.column("bytesDone", .integer).notNull().defaults(to: 0)
+                t.column("filesTotal", .integer).notNull().defaults(to: 0)
+                t.column("filesDone", .integer).notNull().defaults(to: 0)
+                t.column("startedAt", .datetime)
+                t.column("finishedAt", .datetime)
+                t.column("errorSummary", .text)
+                t.column("hashAlgos", .text).notNull().defaults(to: "xxh64")
+                t.column("verifyMode", .text).notNull().defaults(to: "standard")
+                    .check { ["standard", "paranoid"].contains($0) }
+                t.column("maxRetries", .integer).notNull().defaults(to: 1)
+                t.column("preserveAttributes", .text).notNull().defaults(to: "datesPerms")
+                    .check { ["none", "datesPerms", "full"].contains($0) }
+                t.column("filterJSON", .text)
+                t.column("ejectSourceWhenDone", .boolean).notNull().defaults(to: false)
+            }
+            try db.execute(sql: """
+                INSERT INTO copyJob_new (
+                    id, createdAt, label, state, mode, sourcePath, sourceVolumeUUID, assetId,
+                    bytesTotal, bytesDone, filesTotal, filesDone, startedAt, finishedAt, errorSummary,
+                    hashAlgos, verifyMode, maxRetries, preserveAttributes, filterJSON, ejectSourceWhenDone
+                )
+                SELECT
+                    id, createdAt, label, state, mode, sourcePath, sourceVolumeUUID, assetId,
+                    bytesTotal, bytesDone, filesTotal, filesDone, startedAt, finishedAt, errorSummary,
+                    hashAlgos, verifyMode, 1, 'datesPerms', NULL, 0
+                FROM copyJob
+                """)
+            try db.drop(table: CopyJobRecord.databaseTableName)
+            try db.rename(table: "copyJob_new", to: CopyJobRecord.databaseTableName)
+
+            try db.create(table: "copyDestination_new") { t in
+                t.column("id", .text).primaryKey()
+                t.column("jobId", .text).notNull()
+                    .references(CopyJobRecord.databaseTableName, onDelete: .cascade)
+                t.column("rootPath", .text).notNull()
+                t.column("volumeUUID", .text)
+                t.column("status", .text).notNull().defaults(to: "pending")
+                    .check { ["pending", "completed", "failed"].contains($0) }
+            }
+            try db.execute(sql: """
+                INSERT INTO copyDestination_new (id, jobId, rootPath, volumeUUID, status)
+                SELECT id, jobId, rootPath, volumeUUID, 'pending'
+                FROM copyDestination
+                """)
+            try db.drop(table: CopyDestinationRecord.databaseTableName)
+            try db.rename(table: "copyDestination_new", to: CopyDestinationRecord.databaseTableName)
+        }
+
         return migrator
     }
 }

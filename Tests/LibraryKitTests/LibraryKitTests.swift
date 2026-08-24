@@ -854,4 +854,99 @@ final class LibraryKitTests: XCTestCase {
         let fetchedPlainInstance = try dbPool.read { db in try FileInstanceRecord.fetchOne(db, key: plainInstance.id) }
         XCTAssertNil(fetchedPlainInstance?.extraHashes)
     }
+
+    // MARK: 17. V2-M5 — `v5` migration: copyJob + copyDestination rebuild
+
+    /// Builds a v4-shaped database (migrated only up to "v4", i.e. before
+    /// `copyJob` gained `maxRetries`/`preserveAttributes`/`filterJSON`/
+    /// `ejectSourceWhenDone` and `copyDestination` gained `status`), inserts
+    /// v4-shaped rows by hand, then migrates the rest of the way to "v5" —
+    /// the standard create-copy-drop-rename rebuild both tables need since
+    /// `preserveAttributes`/`status` are CHECK'd columns SQLite can't add via
+    /// a plain `ALTER ... ADD COLUMN`. Both pre-existing rows must survive
+    /// with the new columns defaulted, and both new/widened CHECKs must be
+    /// enforced, not merely absent.
+    func testV4ToV5MigrationRebuildsCopyJobAndCopyDestinationPreservingRowsWithDefaults() throws {
+        let url = makeBundleURL()
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let dbURL = url.appendingPathComponent("library.sqlite", isDirectory: false)
+        let dbPool = try DatabasePool(path: dbURL.path)
+
+        try Migrations.makeMigrator().migrate(dbPool, upTo: "v4")
+
+        let preExistingJobId = UUID().uuidString
+        let preExistingDestId = UUID().uuidString
+        let createdAt = Date()
+        try dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO copyJob (
+                    id, createdAt, label, state, mode, sourcePath, sourceVolumeUUID, assetId,
+                    bytesTotal, bytesDone, filesTotal, filesDone, startedAt, finishedAt, errorSummary,
+                    hashAlgos, verifyMode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    preExistingJobId, createdAt, "Pre-v5 job", "completed", "offload", "/Volumes/Card1", nil, nil,
+                    1000, 1000, 1, 1, createdAt, createdAt, nil, "xxh64", "standard",
+                ]
+            )
+            try db.execute(
+                sql: "INSERT INTO copyDestination (id, jobId, rootPath, volumeUUID) VALUES (?, ?, ?, ?)",
+                arguments: [preExistingDestId, preExistingJobId, "/Volumes/Dest1", nil]
+            )
+        }
+
+        // Sanity: still really on "v4" — neither new column exists yet.
+        XCTAssertThrowsError(try dbPool.read { db in try Row.fetchAll(db, sql: "SELECT preserveAttributes FROM copyJob") })
+        XCTAssertThrowsError(try dbPool.read { db in try Row.fetchAll(db, sql: "SELECT status FROM copyDestination") })
+
+        // Now migrate the rest of the way (through "v5").
+        try Migrations.makeMigrator().migrate(dbPool)
+
+        let migratedJob = try dbPool.read { db in try CopyJobRecord.fetchOne(db, key: preExistingJobId) }
+        XCTAssertEqual(migratedJob?.label, "Pre-v5 job")
+        XCTAssertEqual(migratedJob?.state, .completed)
+        XCTAssertEqual(migratedJob?.hashAlgos, "xxh64")
+        XCTAssertEqual(migratedJob?.maxRetries, 1, "pre-existing rows must default to no automatic retries")
+        XCTAssertEqual(migratedJob?.preserveAttributes, .datesPerms, "pre-existing rows must default to datesPerms")
+        XCTAssertNil(migratedJob?.filterJSON, "pre-existing rows must default to no filter")
+        XCTAssertEqual(migratedJob?.ejectSourceWhenDone, false)
+
+        let migratedDest = try dbPool.read { db in try CopyDestinationRecord.fetchOne(db, key: preExistingDestId) }
+        XCTAssertEqual(migratedDest?.rootPath, "/Volumes/Dest1")
+        XCTAssertEqual(migratedDest?.status, .pending, "pre-existing destination rows must default to pending")
+
+        // The new CHECKs accept every valid value...
+        try dbPool.write { db in
+            try CopyJobRecord(
+                id: UUID().uuidString, createdAt: Date(), label: "full attrs", state: .scheduled,
+                mode: .offload, sourcePath: "/Volumes/Card1", maxRetries: 3, preserveAttributes: .full,
+                filterJSON: "{\"include\":[],\"exclude\":[],\"skipHidden\":true}", ejectSourceWhenDone: true
+            ).insert(db)
+            try CopyDestinationRecord(
+                id: UUID().uuidString, jobId: preExistingJobId, rootPath: "/Volumes/Dest2", status: .failed
+            ).insert(db)
+        }
+
+        // ...and reject an invalid one — the CHECK is enforced, not merely absent.
+        XCTAssertThrowsError(try dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO copyJob (
+                    id, createdAt, label, state, mode, sourcePath, bytesTotal, bytesDone, filesTotal, filesDone,
+                    hashAlgos, verifyMode, maxRetries, preserveAttributes, ejectSourceWhenDone
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'xxh64', 'standard', 1, 'bogus', 0)
+                """,
+                arguments: [UUID().uuidString, Date(), "bad", "scheduled", "offload", "/x"]
+            )
+        })
+        XCTAssertThrowsError(try dbPool.write { db in
+            try db.execute(
+                sql: "INSERT INTO copyDestination (id, jobId, rootPath, status) VALUES (?, ?, ?, ?)",
+                arguments: [UUID().uuidString, preExistingJobId, "/Volumes/Dest3", "bogus"]
+            )
+        })
+    }
 }

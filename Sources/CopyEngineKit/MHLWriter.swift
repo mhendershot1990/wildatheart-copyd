@@ -29,18 +29,31 @@ public struct MHLEntry: Sendable, Equatable {
     public var xxh64: String { hashes[.xxh64] ?? "" }
 }
 
-/// Identifies the tool/host that produced a generation manifest.
+/// Identifies the tool/host/operator that produced a generation manifest.
 public struct MHLCreatorInfo: Sendable, Equatable {
     public let toolName: String
     public let toolVersion: String
     public let hostname: String
     public let creationDate: Date
+    /// V2-M5: `AppSettings.operatorName`, if the user has set one — a
+    /// separate `<username>` element alongside `hostname`, per the
+    /// milestone's "add it as a separate element, keep hostname" note.
+    /// `nil`/empty skips the element entirely rather than writing one with
+    /// empty text.
+    public let operatorName: String?
 
-    public init(toolName: String, toolVersion: String, hostname: String, creationDate: Date) {
+    public init(
+        toolName: String,
+        toolVersion: String,
+        hostname: String,
+        creationDate: Date,
+        operatorName: String? = nil
+    ) {
         self.toolName = toolName
         self.toolVersion = toolVersion
         self.hostname = hostname
         self.creationDate = creationDate
+        self.operatorName = operatorName
     }
 }
 
@@ -145,6 +158,9 @@ public enum MHLWriter {
             XMLElement(name: "creationdate", stringValue: dateFormatter.string(from: creatorInfo.creationDate))
         )
         creatorInfoElement.addChild(XMLElement(name: "hostname", stringValue: creatorInfo.hostname))
+        if let operatorName = creatorInfo.operatorName, !operatorName.isEmpty {
+            creatorInfoElement.addChild(XMLElement(name: "username", stringValue: operatorName))
+        }
         let toolElement = XMLElement(name: "tool", stringValue: creatorInfo.toolName)
         toolElement.addAttribute(XMLNode.attribute(withName: "version", stringValue: creatorInfo.toolVersion) as! XMLNode)
         creatorInfoElement.addChild(toolElement)

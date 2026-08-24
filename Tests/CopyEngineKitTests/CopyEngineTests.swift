@@ -202,10 +202,15 @@ final class CopyEngineTests: XCTestCase {
         XCTAssertEqual(ctdByDest[dest1Row.id]?.state, .verified, "uncorrupted destination should still verify")
         XCTAssertEqual(ctdByDest[dest2Row.id]?.state, .failed, "corrupted destination must fail verification")
 
-        // No fileInstance rows for the failed task, even though dest1 verified fine —
-        // task-level failure is final regardless of any single destination's result.
+        // V2-M5 per-destination independence: even though the TASK is `.failed`
+        // (unchanged rule — a task is only `.done` once every destination
+        // verifies), the destination that DID verify still gets its
+        // `fileInstance` row; only the corrupted destination doesn't.
         if let fileId = corruptedTask.fileId {
-            XCTAssertTrue(try fileInstances(fileId: fileId, in: bundle).isEmpty)
+            let instances = try fileInstances(fileId: fileId, in: bundle)
+            XCTAssertEqual(instances.count, 1, "only the surviving destination should have a fileInstance row")
+            XCTAssertEqual(instances.first?.rootPath, dest1.path)
+            XCTAssertEqual(instances.first?.status, .verified)
         }
 
         // Every other task must be done and fully verified.

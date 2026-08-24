@@ -46,5 +46,11 @@ struct OffloadApp: App {
             }
             #endif
         }
+
+        // V2-M5: standard macOS Settings window (Cmd-,), editing the
+        // process-wide `AppSettings` singleton directly.
+        Settings {
+            SettingsView()
+        }
     }
 }

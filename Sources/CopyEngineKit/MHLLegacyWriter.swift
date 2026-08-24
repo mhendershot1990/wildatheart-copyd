@@ -61,7 +61,11 @@ public enum MHLLegacyWriter {
 
         let creatorInfoElement = XMLElement(name: "creatorinfo")
         creatorInfoElement.addChild(XMLElement(name: "name", stringValue: creator.toolName))
-        creatorInfoElement.addChild(XMLElement(name: "username", stringValue: ProcessInfo.processInfo.userName))
+        // V2-M5: prefer `AppSettings.operatorName` (via `creator.operatorName`)
+        // once the user has set one; falls back to the OS account name exactly
+        // as before when they haven't.
+        let username = (creator.operatorName?.isEmpty == false) ? creator.operatorName! : ProcessInfo.processInfo.userName
+        creatorInfoElement.addChild(XMLElement(name: "username", stringValue: username))
         creatorInfoElement.addChild(XMLElement(name: "hostname", stringValue: creator.hostname))
         creatorInfoElement.addChild(XMLElement(name: "tool", stringValue: "\(creator.toolName) v\(creator.toolVersion)"))
         creatorInfoElement.addChild(XMLElement(name: "startdate", stringValue: dateFormatter.string(from: creator.creationDate)))

@@ -42,3 +42,34 @@ struct JobStateBadge: View {
         }
     }
 }
+
+/// V2-M5: same small colored capsule, for a single `copyDestination`'s
+/// settled `DestinationStatus` — `JobDetailPane`'s destination rows.
+struct DestinationStatusBadge: View {
+    let status: DestinationStatus
+
+    var body: some View {
+        Text(label)
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.18), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private var label: String {
+        switch status {
+        case .pending: return "Pending"
+        case .completed: return "Completed"
+        case .failed: return "Failed"
+        }
+    }
+
+    private var color: Color {
+        switch status {
+        case .completed: return .green
+        case .failed: return .red
+        case .pending: return .gray
+        }
+    }
+}

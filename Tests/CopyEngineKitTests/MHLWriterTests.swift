@@ -271,9 +271,15 @@ final class MHLWriterTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: sourceAscmhl.path))
     }
 
-    // MARK: 4. Failed job writes no manifest
+    // MARK: 4. Failed job: MHL still written at whichever destination came through clean
 
-    func testFailedJobWritesNoMHLAtAnyDestination() async throws {
+    /// V2-M5 per-destination independence: only ONE destination (`dest2`) has
+    /// a corrupted file, so every task fails overall (a task is `.done` only
+    /// once ALL its destinations verify) — but `dest1`, which never had
+    /// anything go wrong, still settles `copyDestination.status == .completed`
+    /// and gets its own MHL manifest, even though the job as a whole lands on
+    /// `.failed`. `dest2` never verified everything, so it gets no manifest.
+    func testFailedJobStillWritesMHLAtWhicheverDestinationCameThroughClean() async throws {
         let sourceParent = try makeTempDir()
         let layout = try FixtureCard.make(in: sourceParent)
 
@@ -305,15 +311,27 @@ final class MHLWriterTests: XCTestCase {
         XCTAssertEqual(finalState, .failed)
         await engine.waitUntilIdle()
 
-        for dest in [dest1, dest2] {
-            XCTAssertTrue(
-                ascmhlFiles(under: dest, extension: "mhl").isEmpty,
-                "no MHL manifest may be written for a failed job at \(dest.path)"
-            )
-            XCTAssertFalse(
-                FileManager.default.fileExists(atPath: dest.appendingPathComponent("ascmhl").path),
-                "no ascmhl folder at all may be created for a failed job at \(dest.path)"
-            )
+        let destinationRows = try await bundle.dbPool.read { db in
+            try CopyDestinationRecord.filter(Column("jobId") == jobId).fetchAll(db)
         }
+        guard let dest1Row = destinationRows.first(where: { $0.rootPath == dest1.path }),
+              let dest2Row = destinationRows.first(where: { $0.rootPath == dest2.path }) else {
+            return XCTFail("missing destination rows")
+        }
+        XCTAssertEqual(dest1Row.status, .completed)
+        XCTAssertEqual(dest2Row.status, .failed)
+
+        XCTAssertFalse(
+            ascmhlFiles(under: dest1, extension: "mhl").isEmpty,
+            "the destination that came through clean must still get an MHL manifest, even inside a `.failed` job"
+        )
+        XCTAssertTrue(
+            ascmhlFiles(under: dest2, extension: "mhl").isEmpty,
+            "no MHL manifest may be written for a destination that never fully verified"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: dest2.appendingPathComponent("ascmhl").path),
+            "no ascmhl folder at all may be created for a destination that never fully verified"
+        )
     }
 }

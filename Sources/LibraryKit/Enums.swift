@@ -116,3 +116,26 @@ public enum CameraVendor: String, Codable, Sendable, DatabaseValueConvertible {
     case blackmagic
     case dji
 }
+
+/// V2-M5: how thoroughly a copy job preserves source file attributes at each
+/// destination after copying. `.none` copies bytes only; `.datesPerms` (the
+/// default) also sets the destination's modification date + POSIX
+/// permissions from the source; `.full` additionally copies extended
+/// attributes (xattrs) via `copyfile`.
+public enum AttributePreservation: String, Codable, Sendable, DatabaseValueConvertible {
+    case none
+    case datesPerms
+    case full
+}
+
+/// V2-M5: the settled outcome of one `copyDestination` once its job has
+/// finished the run (`.completed` or `.failed` — never written for a job
+/// that landed on `.paused`/`.cancelled`/`.suspended`, whose destinations are
+/// left `.pending` to be revisited on resume). `.completed` means every one
+/// of that destination's `copyTaskDestination` rows verified; `.failed`
+/// means at least one did not.
+public enum DestinationStatus: String, Codable, Sendable, DatabaseValueConvertible {
+    case pending
+    case completed
+    case failed
+}

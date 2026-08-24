@@ -283,6 +283,24 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
     public var hashAlgos: String
     /// V2-M3 (`v4` migration): `.standard` or `.paranoid`.
     public var verifyMode: VerifyMode
+    /// V2-M5 (`v5` migration): how many total attempts (the first pass plus
+    /// automatic retries) a task within this job may take before it's left
+    /// `.failed` for good. Default `1` — no automatic retries — matches
+    /// every pre-M5 job's behavior exactly.
+    public var maxRetries: Int
+    /// V2-M5 (`v5` migration): how thoroughly this job preserves source file
+    /// attributes at each destination after copying.
+    public var preserveAttributes: AttributePreservation
+    /// V2-M5 (`v5` migration): JSON-encoded `FileFilter` (`CopyEngineKit`
+    /// owns the type; stored as opaque text here to avoid a reverse
+    /// dependency, same convention as `hashAlgos`/`extraHashes`). `nil` when
+    /// the job was created with no filter (every file scanned is included —
+    /// v1 behavior).
+    public var filterJSON: String?
+    /// V2-M5 (`v5` migration): whether the source volume should be ejected
+    /// once this job finishes. Not acted upon until V2-M7; stored now so the
+    /// column exists ahead of that milestone.
+    public var ejectSourceWhenDone: Bool
 
     public init(
         id: String,
@@ -301,7 +319,11 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         finishedAt: Date? = nil,
         errorSummary: String? = nil,
         hashAlgos: String = "xxh64",
-        verifyMode: VerifyMode = .standard
+        verifyMode: VerifyMode = .standard,
+        maxRetries: Int = 1,
+        preserveAttributes: AttributePreservation = .datesPerms,
+        filterJSON: String? = nil,
+        ejectSourceWhenDone: Bool = false
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -320,6 +342,10 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         self.errorSummary = errorSummary
         self.hashAlgos = hashAlgos
         self.verifyMode = verifyMode
+        self.maxRetries = maxRetries
+        self.preserveAttributes = preserveAttributes
+        self.filterJSON = filterJSON
+        self.ejectSourceWhenDone = ejectSourceWhenDone
     }
 }
 
@@ -333,12 +359,18 @@ public struct CopyDestinationRecord: Codable, Sendable, FetchableRecord, Persist
     public var jobId: String
     public var rootPath: String
     public var volumeUUID: String?
+    /// V2-M5 (`v5` migration): this destination's settled outcome, written
+    /// once its job finishes the run (`.completed`/`.failed`) — see
+    /// `DestinationStatus`'s doc. `.pending` for the lifetime of the job
+    /// otherwise (including while `.paused`/`.cancelled`/`.suspended`).
+    public var status: DestinationStatus
 
-    public init(id: String, jobId: String, rootPath: String, volumeUUID: String? = nil) {
+    public init(id: String, jobId: String, rootPath: String, volumeUUID: String? = nil, status: DestinationStatus = .pending) {
         self.id = id
         self.jobId = jobId
         self.rootPath = rootPath
         self.volumeUUID = volumeUUID
+        self.status = status
     }
 }
 
