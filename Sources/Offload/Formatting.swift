@@ -52,6 +52,30 @@ enum Formatting {
         case .other: return "doc"
         }
     }
+
+    static func clipTypeBadge(_ type: ClipType) -> String {
+        switch type {
+        case .imageSequence: return "SEQ"
+        case .redClip: return "RED"
+        }
+    }
+
+    static func symbolName(for clipType: ClipType) -> String {
+        switch clipType {
+        case .imageSequence: return "square.stack.3d.down.right"
+        case .redClip: return "film.stack"
+        }
+    }
+
+    /// Simplest-option note: the `clip` table stores `firstFrame`/`lastFrame`
+    /// as plain `Int`s, so the original zero-padded digit width (e.g.
+    /// ARRIRAW's 7-digit frame numbers) isn't retained — reconstructing it
+    /// would need an extra schema column this migration doesn't have. The
+    /// range is shown as plain integers rather than zero-padded.
+    static func frameRange(_ clip: ClipRecord) -> String {
+        guard let first = clip.firstFrame, let last = clip.lastFrame else { return "—" }
+        return "\(first)–\(last)"
+    }
 }
 
 extension FileRecord {
@@ -63,3 +87,6 @@ extension FileRecord {
 // `FileRecord` already has a stored `id: String`; this just lets SwiftUI's
 // `Table`/`ForEach` use it directly instead of threading `id: \.id` everywhere.
 extension FileRecord: Identifiable {}
+
+// Same reasoning as `FileRecord` above, for the clip grid/table.
+extension ClipRecord: Identifiable {}

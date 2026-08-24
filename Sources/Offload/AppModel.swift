@@ -86,6 +86,14 @@ final class AppModel {
     /// mini-aggregate never need a second fetch just to re-derive them.
     var selectedFileRecords: [FileRecord] = []
 
+    /// V2-M1: the clip currently selected in the middle pane's grouped
+    /// List/Thumbnails modes (set when a clip row/tile is clicked, which
+    /// also drills into it) — drives the right pane's clip-detail view.
+    /// `FileDetailPane` checks `selectedFileIds` first, so a file selected
+    /// while drilled into this clip's frames still takes priority, exactly
+    /// like any other file selection.
+    var selectedClipId: String?
+
     // MARK: Errors
 
     var presentedError: PresentableError?
@@ -206,6 +214,7 @@ final class AppModel {
         selectedAssetId = nil
         selectedFileIds = []
         selectedFileRecords = []
+        selectedClipId = nil
     }
 
     // MARK: Errors

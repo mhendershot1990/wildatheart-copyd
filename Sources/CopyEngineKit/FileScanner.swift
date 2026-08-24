@@ -105,10 +105,16 @@ public enum FileScanner {
         return results
     }
 
-    /// Classifies a file extension into a `MediaKind`: UTType conformance decides
-    /// video/image/audio; a fixed sidecar-extension list catches known non-media
-    /// production files (XML/EDL/ALE/CDL/TXT); everything else is `.other`.
+    /// Classifies a file extension into a `MediaKind`. V2-M1: `MediaClassifier`'s
+    /// fixed pro-format table (RED/ARRI/etc.) is consulted first; only an
+    /// extension it doesn't recognize falls through to the original v1 logic —
+    /// UTType conformance decides video/image/audio, a fixed sidecar-extension
+    /// list catches known non-media production files (XML/EDL/ALE/CDL/TXT), and
+    /// everything else is `.other`.
     static func mediaKind(forExtension ext: String) -> MediaKind {
+        if let kind = MediaClassifier.mediaKind(forExtension: ext) {
+            return kind
+        }
         if let type = UTType(filenameExtension: ext) {
             if type.conforms(to: .movie) || type.conforms(to: .video) {
                 return .video

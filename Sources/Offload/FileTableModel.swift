@@ -18,13 +18,18 @@ final class FileTableModel {
 
     private var queries: LibraryQueries?
     private var assetIds: [String] = []
+    private var clipFilter: ClipFilter = .any
     private let pageSize = 200
 
     /// Points the model at a new selection (a folder's or asset's file set)
-    /// and reloads from scratch.
-    func configure(queries: LibraryQueries?, assetIds: [String]) {
+    /// and reloads from scratch. `clipFilter` defaults to `.any` (unchanged
+    /// v1 behavior); V2-M1's grouped middle-pane modes pass `.equals(clipId)`
+    /// for a clip's frame/part drill-in, or `.isNull` for the loose-files
+    /// section.
+    func configure(queries: LibraryQueries?, assetIds: [String], clipFilter: ClipFilter = .any) {
         self.queries = queries
         self.assetIds = assetIds
+        self.clipFilter = clipFilter
         reload()
     }
 
@@ -61,7 +66,9 @@ final class FileTableModel {
         defer { isLoadingMore = false }
         do {
             let anchor: FileAnchor? = reset ? nil : files.last.map { FileAnchor(record: $0, sort: sort) }
-            let page = try queries.filesPage(assetIds: assetIds, sort: sort, limit: pageSize, after: anchor)
+            let page = try queries.filesPage(
+                assetIds: assetIds, sort: sort, limit: pageSize, after: anchor, clipFilter: clipFilter
+            )
             files.append(contentsOf: page)
             if page.count < pageSize {
                 reachedEnd = true

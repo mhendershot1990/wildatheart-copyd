@@ -81,6 +81,7 @@ public actor CopyEngine {
         mode: JobMode
     ) throws -> String {
         let scanned = try FileScanner.scan(root: source)
+        let detectedClips = ClipDetector.detect(files: scanned)
         let bytesTotal = scanned.reduce(Int64(0)) { $0 + $1.sizeBytes }
         let filesTotal = scanned.count
         let now = Date()
@@ -106,6 +107,42 @@ public actor CopyEngine {
             )
             try asset.insert(db)
 
+            // V2-M1: write every detected clip's `clip` row BEFORE the `file`
+            // rows that reference it (`file.clipId` is a foreign key), and
+            // build the lookups `initialThumbState` below needs: which
+            // relative path belongs to which clip, and — for image
+            // sequences only — which single member is the "middle frame"
+            // that actually gets thumbnailed.
+            var clipIdByRelativePath: [String: String] = [:]
+            var imageSequenceMemberPaths: Set<String> = []
+            var middleFrameRelativePaths: Set<String> = []
+            for detected in detectedClips {
+                let clipId = UUID().uuidString
+                try ClipRecord(
+                    id: clipId,
+                    assetId: assetId,
+                    name: detected.name,
+                    clipType: detected.clipType,
+                    directoryPath: detected.directoryPath,
+                    ext: detected.ext,
+                    frameCount: detected.frameCount,
+                    firstFrame: detected.firstFrame,
+                    lastFrame: detected.lastFrame,
+                    totalBytes: detected.totalBytes
+                ).insert(db)
+
+                for relativePath in detected.memberRelativePaths {
+                    clipIdByRelativePath[relativePath] = clipId
+                }
+                if detected.clipType == .imageSequence {
+                    imageSequenceMemberPaths.formUnion(detected.memberRelativePaths)
+                    let middleIndex = detected.frameCount / 2
+                    if detected.memberRelativePaths.indices.contains(middleIndex) {
+                        middleFrameRelativePaths.insert(detected.memberRelativePaths[middleIndex])
+                    }
+                }
+            }
+
             var fileIds: [String: String] = [:] // relativePath -> file id
             for scannedFile in scanned {
                 let fileId = UUID().uuidString
@@ -119,7 +156,12 @@ public actor CopyEngine {
                     sizeBytes: scannedFile.sizeBytes,
                     modDate: scannedFile.modDate,
                     mediaKind: scannedFile.mediaKind,
-                    thumbState: Self.initialThumbState(for: scannedFile.mediaKind)
+                    clipId: clipIdByRelativePath[scannedFile.relativePath],
+                    thumbState: Self.initialThumbState(
+                        for: scannedFile,
+                        imageSequenceMemberPaths: imageSequenceMemberPaths,
+                        middleFrameRelativePaths: middleFrameRelativePaths
+                    )
                 ).insert(db)
             }
 
@@ -178,11 +220,31 @@ public actor CopyEngine {
     /// If the source card is ejected before `ThumbnailService` reaches a given
     /// `pending` row, that row ends up `failed` — which is retryable (reset it back
     /// to `pending`) but v1 has no automatic retry loop for it.
-    private static func initialThumbState(for mediaKind: MediaKind) -> ThumbState {
+    private static func initialThumbStateByMediaKind(for mediaKind: MediaKind) -> ThumbState {
         switch mediaKind {
         case .video, .image: return .pending
         case .audio, .sidecar, .other: return .unsupported
         }
+    }
+
+    /// V2-M1: same per-`mediaKind` rule as above, except for a file that
+    /// belongs to an `.imageSequence` clip — there, only the single "middle
+    /// frame" (index `frameCount / 2` in ascending-frame order, computed by
+    /// the caller) gets `pending`; every other member of that sequence is
+    /// `unsupported` from the start, so a 56k-frame ARRIRAW day folder never
+    /// even attempts 56k thumbnails. A `.redClip` (RED `.R3D` parts) is not
+    /// in `imageSequenceMemberPaths` at all, so it falls straight through to
+    /// the ordinary per-`mediaKind` rule and gets thumbnailed like any other
+    /// video file. A loose file (in neither set) is unaffected.
+    private static func initialThumbState(
+        for scannedFile: ScannedFile,
+        imageSequenceMemberPaths: Set<String>,
+        middleFrameRelativePaths: Set<String>
+    ) -> ThumbState {
+        if imageSequenceMemberPaths.contains(scannedFile.relativePath) {
+            return middleFrameRelativePaths.contains(scannedFile.relativePath) ? .pending : .unsupported
+        }
+        return initialThumbStateByMediaKind(for: scannedFile.mediaKind)
     }
 
     // MARK: - Serial queue

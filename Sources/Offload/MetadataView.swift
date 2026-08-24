@@ -17,6 +17,7 @@ struct MetadataView: View {
                     LabeledContent("Assets", value: "\(assetCount)")
                 }
                 LabeledContent("Files", value: "\(aggregate.fileCount)")
+                LabeledContent("Clips", value: "\(aggregate.clipCount)")
                 LabeledContent(
                     "Total Size",
                     value: ByteCountFormatter.string(fromByteCount: aggregate.totalBytes, countStyle: .file)

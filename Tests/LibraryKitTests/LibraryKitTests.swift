@@ -49,6 +49,7 @@ final class LibraryKitTests: XCTestCase {
         ext: String = "mov",
         sizeBytes: Int64,
         mediaKind: MediaKind = .video,
+        clipId: String? = nil,
         xxh64: String? = nil
     ) -> FileRecord {
         FileRecord(
@@ -59,7 +60,26 @@ final class LibraryKitTests: XCTestCase {
             ext: ext,
             sizeBytes: sizeBytes,
             mediaKind: mediaKind,
+            clipId: clipId,
             xxh64: xxh64
+        )
+    }
+
+    private func makeClip(
+        id: String = UUID().uuidString,
+        assetId: String,
+        name: String,
+        clipType: ClipType = .imageSequence,
+        directoryPath: String = "",
+        ext: String = "dng",
+        frameCount: Int = 3,
+        firstFrame: Int? = nil,
+        lastFrame: Int? = nil,
+        totalBytes: Int64 = 0
+    ) -> ClipRecord {
+        ClipRecord(
+            id: id, assetId: assetId, name: name, clipType: clipType, directoryPath: directoryPath,
+            ext: ext, frameCount: frameCount, firstFrame: firstFrame, lastFrame: lastFrame, totalBytes: totalBytes
         )
     }
 
@@ -338,7 +358,10 @@ final class LibraryKitTests: XCTestCase {
 
         // Empty selection short-circuits to zero without touching the database.
         let empty = try queries.aggregate(assetIds: [])
-        XCTAssertEqual(empty, SelectionAggregate(fileCount: 0, totalBytes: 0, countsByMediaKind: [:], hashedCount: 0, verifiedFileCount: 0))
+        XCTAssertEqual(
+            empty,
+            SelectionAggregate(fileCount: 0, totalBytes: 0, countsByMediaKind: [:], hashedCount: 0, verifiedFileCount: 0, clipCount: 0)
+        )
     }
 
     // MARK: 7. assetIds(inFolderRecursive:)
@@ -514,5 +537,160 @@ final class LibraryKitTests: XCTestCase {
         XCTAssertEqual(fetchedAsset?.id, asset.id)
         XCTAssertEqual(fetchedAsset?.name, "Card 1")
         XCTAssertNil(try queries.asset(id: "nonexistent-asset"))
+    }
+
+    // MARK: 11. V2-M1 — clipsPage pagination
+
+    func testClipsPagePagination() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let assetA = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Asset A")
+        let assetB = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Asset B")
+        try insert(assetA, in: bundle.dbPool)
+        try insert(assetB, in: bundle.dbPool)
+
+        var allClips: [ClipRecord] = []
+        for i in 0..<250 {
+            let assetId = (i % 2 == 0) ? assetA.id : assetB.id
+            // Intentional name ties across 10 buckets, so pagination must
+            // tie-break by id, same discipline as `filesPage`'s (column, id).
+            let name = "Clip_\(i % 10)"
+            allClips.append(makeClip(assetId: assetId, name: name, frameCount: 3 + i))
+        }
+        try bundle.dbPool.write { db in
+            for clip in allClips { try clip.insert(db) }
+        }
+
+        let assetIds = [assetA.id, assetB.id]
+        var paged: [ClipRecord] = []
+        var anchor: ClipAnchor?
+        while true {
+            let batch = try queries.clipsPage(assetIds: assetIds, limit: 40, after: anchor)
+            if batch.isEmpty { break }
+            paged.append(contentsOf: batch)
+            anchor = ClipAnchor(record: batch.last!)
+        }
+
+        XCTAssertEqual(paged.count, allClips.count, "page union should cover every row exactly once")
+        XCTAssertEqual(Set(paged.map(\.id)).count, allClips.count, "no duplicates across pages")
+
+        let expectedOrder = allClips.sorted { $0.name != $1.name ? $0.name < $1.name : $0.id < $1.id }
+        XCTAssertEqual(paged.map(\.id), expectedOrder.map(\.id), "global (name, id) ordering must match")
+
+        XCTAssertTrue(try queries.clipsPage(assetIds: [], limit: 10, after: nil).isEmpty)
+    }
+
+    // MARK: 12. V2-M1 — filesPage's clipId tri-state filter
+
+    func testFilesPageClipFilterTriState() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let asset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Card")
+        try insert(asset, in: bundle.dbPool)
+
+        let clipA = makeClip(assetId: asset.id, name: "ClipA", frameCount: 3)
+        let clipB = makeClip(assetId: asset.id, name: "ClipB", frameCount: 2)
+        try insert(clipA, in: bundle.dbPool)
+        try insert(clipB, in: bundle.dbPool)
+
+        let clipAFiles = (0..<3).map { i in
+            makeFile(
+                assetId: asset.id, relativePath: "a\(i).dng", fileName: "a\(i).dng", ext: "dng",
+                sizeBytes: 100, mediaKind: .image, clipId: clipA.id
+            )
+        }
+        let clipBFiles = (0..<2).map { i in
+            makeFile(
+                assetId: asset.id, relativePath: "b\(i).dng", fileName: "b\(i).dng", ext: "dng",
+                sizeBytes: 100, mediaKind: .image, clipId: clipB.id
+            )
+        }
+        let looseFiles = (0..<4).map { i in
+            makeFile(assetId: asset.id, relativePath: "loose\(i).mov", fileName: "loose\(i).mov", sizeBytes: 100)
+        }
+        try bundle.dbPool.write { db in
+            for file in clipAFiles + clipBFiles + looseFiles { try file.insert(db) }
+        }
+
+        // .any (the default) — unchanged v1 behavior: every file.
+        let any = try queries.filesPage(assetIds: [asset.id], sort: .name(ascending: true), limit: 100, after: nil)
+        XCTAssertEqual(any.count, 9)
+
+        // .equals(clipA.id) — only clip A's 3 members.
+        let equalsA = try queries.filesPage(
+            assetIds: [asset.id], sort: .name(ascending: true), limit: 100, after: nil, clipFilter: .equals(clipA.id)
+        )
+        XCTAssertEqual(Set(equalsA.map(\.id)), Set(clipAFiles.map(\.id)))
+
+        // .isNull — only the 4 loose files.
+        let isNull = try queries.filesPage(
+            assetIds: [asset.id], sort: .name(ascending: true), limit: 100, after: nil, clipFilter: .isNull
+        )
+        XCTAssertEqual(Set(isNull.map(\.id)), Set(looseFiles.map(\.id)))
+    }
+
+    // MARK: 13. V2-M1 — aggregate's clipCount
+
+    func testAggregateClipCount() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let asset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Card")
+        try insert(asset, in: bundle.dbPool)
+        let otherAsset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Other")
+        try insert(otherAsset, in: bundle.dbPool)
+
+        try bundle.dbPool.write { db in
+            try makeClip(assetId: asset.id, name: "Clip1").insert(db)
+            try makeClip(assetId: asset.id, name: "Clip2").insert(db)
+            try makeClip(assetId: otherAsset.id, name: "OtherClip").insert(db)
+        }
+
+        let aggregate = try queries.aggregate(assetIds: [asset.id])
+        XCTAssertEqual(aggregate.clipCount, 2)
+
+        let combined = try queries.aggregate(assetIds: [asset.id, otherAsset.id])
+        XCTAssertEqual(combined.clipCount, 3)
+    }
+
+    // MARK: 14. V2-M1 — middleFrameFile
+
+    func testMiddleFrameFile() throws {
+        let bundle = try makeBundle()
+        let queries = LibraryQueries(dbPool: bundle.dbPool)
+
+        let asset = makeAsset(folderId: LibraryBundle.rootFolderID, name: "Card")
+        try insert(asset, in: bundle.dbPool)
+        let clip = makeClip(assetId: asset.id, name: "Seq", frameCount: 3)
+        try insert(clip, in: bundle.dbPool)
+
+        var pendingMiddle = makeFile(
+            assetId: asset.id, relativePath: "seq.0002.dng", fileName: "seq.0002.dng", ext: "dng",
+            sizeBytes: 100, mediaKind: .image, clipId: clip.id
+        )
+        pendingMiddle.thumbState = .pending
+        var unsupported1 = makeFile(
+            assetId: asset.id, relativePath: "seq.0001.dng", fileName: "seq.0001.dng", ext: "dng",
+            sizeBytes: 100, mediaKind: .image, clipId: clip.id
+        )
+        unsupported1.thumbState = .unsupported
+        var unsupported2 = makeFile(
+            assetId: asset.id, relativePath: "seq.0003.dng", fileName: "seq.0003.dng", ext: "dng",
+            sizeBytes: 100, mediaKind: .image, clipId: clip.id
+        )
+        unsupported2.thumbState = .unsupported
+
+        try bundle.dbPool.write { db in
+            try pendingMiddle.insert(db)
+            try unsupported1.insert(db)
+            try unsupported2.insert(db)
+        }
+
+        let found = try queries.middleFrameFile(clipId: clip.id)
+        XCTAssertEqual(found?.id, pendingMiddle.id)
+
+        XCTAssertNil(try queries.middleFrameFile(clipId: "nonexistent-clip"))
     }
 }

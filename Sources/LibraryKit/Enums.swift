@@ -75,3 +75,9 @@ public enum TaskDestinationState: String, Codable, Sendable, DatabaseValueConver
     case verified
     case failed
 }
+
+/// The kind of pro-format clip a `ClipDetector` grouping represents.
+public enum ClipType: String, Codable, Sendable, DatabaseValueConvertible {
+    case imageSequence
+    case redClip
+}

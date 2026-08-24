@@ -82,6 +82,10 @@ public struct FileRecord: Codable, Sendable, FetchableRecord, PersistableRecord 
     public var sizeBytes: Int64
     public var modDate: Date?
     public var mediaKind: MediaKind
+    /// The `clip` row this file is a member of (a sequence frame or RED
+    /// `.R3D` part), or `nil` for a loose file. Set to `NULL` automatically
+    /// if the clip is ever deleted (`ON DELETE SET NULL`).
+    public var clipId: String?
     public var xxh64: String?
     public var hashedAt: Date?
     public var thumbState: ThumbState
@@ -99,6 +103,7 @@ public struct FileRecord: Codable, Sendable, FetchableRecord, PersistableRecord 
         sizeBytes: Int64,
         modDate: Date? = nil,
         mediaKind: MediaKind,
+        clipId: String? = nil,
         xxh64: String? = nil,
         hashedAt: Date? = nil,
         thumbState: ThumbState = .none,
@@ -115,6 +120,7 @@ public struct FileRecord: Codable, Sendable, FetchableRecord, PersistableRecord 
         self.sizeBytes = sizeBytes
         self.modDate = modDate
         self.mediaKind = mediaKind
+        self.clipId = clipId
         self.xxh64 = xxh64
         self.hashedAt = hashedAt
         self.thumbState = thumbState
@@ -122,6 +128,54 @@ public struct FileRecord: Codable, Sendable, FetchableRecord, PersistableRecord 
         self.codec = codec
         self.resolution = resolution
         self.timecode = timecode
+    }
+}
+
+// MARK: - clip
+
+/// A detected pro-format grouping of `file` rows under one asset: either an
+/// image-sequence (ARRIRAW `.arx`/`.ari`, `.dng`, `.exr`, ...) or a RED
+/// `.RDC` folder's `.R3D` parts. Produced by `ClipDetector` and written by
+/// `CopyEngine.createJob` in the same transaction as the `file` rows it groups.
+public struct ClipRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "clip"
+
+    public var id: String
+    public var assetId: String
+    public var name: String
+    public var clipType: ClipType
+    /// Relative to the asset's root, same convention as `FileRecord.relativePath`.
+    public var directoryPath: String
+    public var ext: String
+    public var frameCount: Int
+    /// `nil` for a `.redClip` (its `.R3D` parts have no frame-number naming).
+    public var firstFrame: Int?
+    /// `nil` for a `.redClip` (its `.R3D` parts have no frame-number naming).
+    public var lastFrame: Int?
+    public var totalBytes: Int64
+
+    public init(
+        id: String,
+        assetId: String,
+        name: String,
+        clipType: ClipType,
+        directoryPath: String,
+        ext: String,
+        frameCount: Int,
+        firstFrame: Int? = nil,
+        lastFrame: Int? = nil,
+        totalBytes: Int64
+    ) {
+        self.id = id
+        self.assetId = assetId
+        self.name = name
+        self.clipType = clipType
+        self.directoryPath = directoryPath
+        self.ext = ext
+        self.frameCount = frameCount
+        self.firstFrame = firstFrame
+        self.lastFrame = lastFrame
+        self.totalBytes = totalBytes
     }
 }
 

@@ -7,6 +7,11 @@ import SwiftUI
 /// - One file -> full detail via `LibraryQueries.fileDetail(id:)`.
 /// - Multiple files -> a mini aggregate (count + total size), computed from
 ///   the already-loaded records the middle pane handed over (no extra query).
+/// - V2-M1: a clip selected (and no file selection) -> clip detail via
+///   `LibraryQueries.clipDetail(id:)` plus a windowed frame list. File
+///   selection still takes priority — selecting one of that clip's own
+///   frames in the frame list below simply shows that frame's detail
+///   instead, same as picking any other file.
 struct FileDetailPane: View {
     @Environment(AppModel.self) private var model
 
@@ -16,6 +21,8 @@ struct FileDetailPane: View {
                 MultiSelectionDetail(records: model.selectedFileRecords)
             } else if let fileId = model.selectedFileIds.first {
                 SingleFileDetail(fileId: fileId)
+            } else if let clipId = model.selectedClipId {
+                ClipDetail(clipId: clipId)
             } else {
                 Text("No selection")
                     .foregroundStyle(.secondary)
@@ -23,6 +30,53 @@ struct FileDetailPane: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}
+
+private struct ClipDetail: View {
+    let clipId: String
+
+    @Environment(AppModel.self) private var model
+    @State private var clip: ClipRecord?
+    @State private var framesModel = FileTableModel()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let clip {
+                Form {
+                    LabeledContent("Name", value: clip.name)
+                    LabeledContent("Type", value: Formatting.clipTypeBadge(clip.clipType))
+                    LabeledContent("Frames", value: "\(clip.frameCount)")
+                    LabeledContent("Range", value: Formatting.frameRange(clip))
+                    LabeledContent(
+                        "Total Size",
+                        value: ByteCountFormatter.string(fromByteCount: clip.totalBytes, countStyle: .file)
+                    )
+                    LabeledContent("Directory", value: clip.directoryPath.isEmpty ? "/" : clip.directoryPath)
+                }
+                .formStyle(.grouped)
+                .frame(maxHeight: 280)
+
+                Divider()
+                Text("Frames").font(.headline).padding(.horizontal).padding(.top, 8).padding(.bottom, 4)
+                FileListTableView(model: framesModel)
+            } else {
+                Text("No selection")
+                    .foregroundStyle(.secondary)
+                    .padding()
+            }
+        }
+        .task(id: clipId) { load() }
+    }
+
+    private func load() {
+        let loaded = try? model.queries?.clipDetail(id: clipId)
+        clip = loaded
+        framesModel.configure(
+            queries: model.queries,
+            assetIds: loaded.map { [$0.assetId] } ?? [],
+            clipFilter: .equals(clipId)
+        )
     }
 }
 

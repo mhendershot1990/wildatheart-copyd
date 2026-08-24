@@ -155,6 +155,41 @@ enum Migrations {
             }
         }
 
+        // V2-M1: pro-format clip model. New table + two ADD COLUMNs only — no
+        // CHECK-constraint rebuild needed, per the milestone's standing
+        // constraints. Never touches "v1" above.
+        migrator.registerMigration("v2") { db in
+            try db.create(table: ClipRecord.databaseTableName) { t in
+                t.column("id", .text).primaryKey()
+                t.column("assetId", .text).notNull()
+                    .references(AssetRecord.databaseTableName, onDelete: .cascade)
+                t.column("name", .text).notNull()
+                t.column("clipType", .text).notNull().check { ["imageSequence", "redClip"].contains($0) }
+                t.column("directoryPath", .text).notNull()
+                t.column("ext", .text).notNull()
+                t.column("frameCount", .integer).notNull()
+                t.column("firstFrame", .integer)
+                t.column("lastFrame", .integer)
+                t.column("totalBytes", .integer).notNull()
+            }
+            try db.create(
+                index: "idx_clip_asset",
+                on: ClipRecord.databaseTableName,
+                columns: ["assetId"],
+                ifNotExists: true
+            )
+
+            try db.alter(table: FileRecord.databaseTableName) { t in
+                t.add(column: "clipId", .text).references(ClipRecord.databaseTableName, onDelete: .setNull)
+            }
+            try db.create(
+                index: "idx_file_clip",
+                on: FileRecord.databaseTableName,
+                columns: ["clipId"],
+                ifNotExists: true
+            )
+        }
+
         return migrator
     }
 }

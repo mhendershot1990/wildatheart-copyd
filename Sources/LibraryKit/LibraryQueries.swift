@@ -77,24 +77,57 @@ public struct SelectionAggregate: Sendable, Equatable {
     public var countsByMediaKind: [MediaKind: Int]
     public var hashedCount: Int
     public var verifiedFileCount: Int
+    public var clipCount: Int
 
     public init(
         fileCount: Int,
         totalBytes: Int64,
         countsByMediaKind: [MediaKind: Int],
         hashedCount: Int,
-        verifiedFileCount: Int
+        verifiedFileCount: Int,
+        clipCount: Int = 0
     ) {
         self.fileCount = fileCount
         self.totalBytes = totalBytes
         self.countsByMediaKind = countsByMediaKind
         self.hashedCount = hashedCount
         self.verifiedFileCount = verifiedFileCount
+        self.clipCount = clipCount
     }
 
     static let zero = SelectionAggregate(
-        fileCount: 0, totalBytes: 0, countsByMediaKind: [:], hashedCount: 0, verifiedFileCount: 0
+        fileCount: 0, totalBytes: 0, countsByMediaKind: [:], hashedCount: 0, verifiedFileCount: 0, clipCount: 0
     )
+}
+
+/// The last row seen on a page of `clipsPage` results, used as the keyset
+/// cursor for fetching the next page. Simplest-correct cursor for V2-M1:
+/// `(name, id)` — clips have no other natural ordering yet, and this mirrors
+/// `FileAnchor`'s (column, id) tie-break shape.
+public struct ClipAnchor: Sendable {
+    public let name: String
+    public let id: String
+
+    public init(name: String, id: String) {
+        self.name = name
+        self.id = id
+    }
+
+    public init(record: ClipRecord) {
+        self.name = record.name
+        self.id = record.id
+    }
+}
+
+/// A tri-state filter for `filesPage`'s optional `clip` membership: `.any`
+/// (no filtering — default, unchanged behavior), `.equals(clipId)` (a single
+/// clip's frames/parts, for the "drill into a clip" UI), or `.isNull` (loose
+/// files not in any clip). Simplest-correct API for the milestone's "clipId
+/// IS NULL" requirement, noted per the milestone spec.
+public enum ClipFilter: Sendable, Equatable {
+    case any
+    case equals(String)
+    case isNull
 }
 
 /// Job states that are not yet terminal.
@@ -259,11 +292,20 @@ public struct LibraryQueries: Sendable {
         assetIds: [String],
         sort: FileSort,
         limit: Int,
-        after anchor: FileAnchor?
+        after anchor: FileAnchor?,
+        clipFilter: ClipFilter = .any
     ) throws -> [FileRecord] {
         if assetIds.isEmpty { return [] }
         return try dbPool.read { db in
             var request = FileRecord.filter(assetIds.contains(Column("assetId")))
+            switch clipFilter {
+            case .any:
+                break
+            case let .equals(clipId):
+                request = request.filter(Column("clipId") == clipId)
+            case .isNull:
+                request = request.filter(Column("clipId") == nil)
+            }
             let column = sort.column
             if let anchor {
                 let op = sort.ascending ? ">" : "<"
@@ -333,12 +375,15 @@ public struct LibraryQueries: Sendable {
             arguments: StatementArguments([FileInstanceStatus.verified.rawValue] + assetIds)
         ) ?? 0
 
+        let clipCount = try ClipRecord.filter(assetIds.contains(Column("assetId"))).fetchCount(db)
+
         return SelectionAggregate(
             fileCount: fileCount,
             totalBytes: totalBytes ?? 0,
             countsByMediaKind: countsByMediaKind,
             hashedCount: hashedCount,
-            verifiedFileCount: verifiedFileCount
+            verifiedFileCount: verifiedFileCount,
+            clipCount: clipCount
         )
     }
 
@@ -372,6 +417,56 @@ public struct LibraryQueries: Sendable {
             guard let file = try FileRecord.fetchOne(db, key: id) else { return nil }
             let instances = try FileInstanceRecord.filter(Column("fileId") == id).fetchAll(db)
             return (file, instances)
+        }
+    }
+
+    // MARK: Clips
+
+    /// Keyset-paginated clips across a set of assets, ordered by `(name, id)`
+    /// — never uses OFFSET and never loads all matching rows, same discipline
+    /// as `filesPage`. Pass the last row of the previous page (via
+    /// `ClipAnchor(record:)`) to fetch the next page.
+    public func clipsPage(
+        assetIds: [String],
+        limit: Int,
+        after anchor: ClipAnchor?
+    ) throws -> [ClipRecord] {
+        if assetIds.isEmpty { return [] }
+        return try dbPool.read { db in
+            var request = ClipRecord.filter(assetIds.contains(Column("assetId")))
+            if let anchor {
+                request = request.filter(
+                    sql: "(name > ? OR (name = ? AND id > ?))",
+                    arguments: [anchor.name, anchor.name, anchor.id]
+                )
+            }
+            return try request
+                .order(sql: "name ASC, id ASC")
+                .limit(limit)
+                .fetchAll(db)
+        }
+    }
+
+    public func clipDetail(id: String) throws -> ClipRecord? {
+        try dbPool.read { db in try ClipRecord.fetchOne(db, key: id) }
+    }
+
+    /// The single member file that's actually eligible for a thumbnail, for
+    /// the grouped Thumbnails mode's "one tile per clip" tile. For an
+    /// `.imageSequence`, `CopyEngine.createJob` leaves exactly one member
+    /// (the middle frame) out of `unsupported`, so this lookup — filtered on
+    /// the indexed `clipId` column plus a `thumbState` check — returns at
+    /// most one row without ever touching the clip's other members; a
+    /// 56k-frame ARRIRAW clip costs the same single indexed read as a
+    /// 3-frame one. For a `.redClip`, every `.R3D` part is left `pending`
+    /// like any other video file, so this simply returns one of them as a
+    /// representative. `nil` if the clip currently has no such member.
+    public func middleFrameFile(clipId: String) throws -> FileRecord? {
+        try dbPool.read { db in
+            try FileRecord
+                .filter(Column("clipId") == clipId)
+                .filter(Column("thumbState") != ThumbState.unsupported.rawValue)
+                .fetchOne(db)
         }
     }
 

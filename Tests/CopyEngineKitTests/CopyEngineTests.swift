@@ -304,4 +304,105 @@ final class CopyEngineTests: XCTestCase {
         // The source tree itself must be untouched — no stray .copying files.
         XCTAssertTrue(findCopyingFiles(under: layout.rootURL).isEmpty)
     }
+
+    // MARK: 6. V2-M1 — clip detection wired into createJob
+
+    /// `createJob` must, in the same transaction as its `file` rows: write
+    /// one `clip` row per `ClipDetector`-detected grouping, set every
+    /// member's `file.clipId`, and — for an `.imageSequence` clip only —
+    /// leave just the middle frame (index `frameCount / 2`, ascending frame
+    /// order) `pending` for thumbnailing while every other member is
+    /// `unsupported`. A `.redClip`'s `.R3D` parts are all `pending` like any
+    /// other video file (no middle-frame restriction), and a loose file is
+    /// unaffected either way.
+    func testCreateJobDetectsClipsSetsFileClipIdAndMiddleFrameThumbState() async throws {
+        let sourceParent = try makeTempDir()
+        let root = sourceParent.appendingPathComponent("ClipFixture", isDirectory: true)
+        let fm = FileManager.default
+
+        // A 7-frame ARRIRAW image sequence (7-digit frame numbers, ARRI style).
+        let seqName = "C001C003_250110_R25P"
+        let seqDir = root.appendingPathComponent(seqName, isDirectory: true)
+        try fm.createDirectory(at: seqDir, withIntermediateDirectories: true)
+        let frameNumbers = Array(885_528...885_534) // 7 frames
+        var seqRelativePaths: [String] = []
+        for frame in frameNumbers {
+            let name = "\(seqName).\(String(format: "%07d", frame)).arx"
+            try Data([0]).write(to: seqDir.appendingPathComponent(name))
+            seqRelativePaths.append("\(seqName)/\(name)")
+        }
+
+        // A RED `.RDC` folder with 3 `.R3D` parts.
+        let rdcDir = root.appendingPathComponent("B001_C001.RDC", isDirectory: true)
+        try fm.createDirectory(at: rdcDir, withIntermediateDirectories: true)
+        for i in 1...3 {
+            try Data([0]).write(to: rdcDir.appendingPathComponent("B001_C001_\(String(format: "%03d", i)).R3D"))
+        }
+
+        // A loose (non-clip) video file.
+        try Data([0]).write(to: root.appendingPathComponent("loose.mov"))
+
+        let bundle = try makeBundle()
+        let engine = CopyEngine(bundle: bundle)
+
+        let jobId = try await engine.createJob(
+            source: root, destinations: [], label: "clips", targetFolderId: LibraryBundle.rootFolderID, mode: .index
+        )
+
+        guard let createdJob = try job(jobId, in: bundle), let assetId = createdJob.assetId else {
+            return XCTFail("job/asset missing")
+        }
+
+        let clips = try await bundle.dbPool.read { db in
+            try ClipRecord.filter(Column("assetId") == assetId).fetchAll(db)
+        }
+        XCTAssertEqual(clips.count, 2, "one imageSequence clip + one redClip")
+
+        guard let seqClip = clips.first(where: { $0.clipType == .imageSequence }) else {
+            return XCTFail("missing imageSequence clip")
+        }
+        XCTAssertEqual(seqClip.name, seqName)
+        XCTAssertEqual(seqClip.frameCount, 7)
+        XCTAssertEqual(seqClip.firstFrame, 885_528)
+        XCTAssertEqual(seqClip.lastFrame, 885_534)
+
+        guard let redClip = clips.first(where: { $0.clipType == .redClip }) else {
+            return XCTFail("missing redClip")
+        }
+        XCTAssertEqual(redClip.name, "B001_C001")
+        XCTAssertEqual(redClip.frameCount, 3)
+
+        let fileRows = try files(assetId: assetId, in: bundle)
+        let fileByRelativePath = Dictionary(uniqueKeysWithValues: fileRows.map { ($0.relativePath, $0) })
+
+        // Every sequence frame's file.clipId points at the sequence clip.
+        for relativePath in seqRelativePaths {
+            guard let file = fileByRelativePath[relativePath] else {
+                return XCTFail("missing file row for \(relativePath)")
+            }
+            XCTAssertEqual(file.clipId, seqClip.id)
+        }
+
+        // Exactly one sequence member is `pending` — the middle frame, index
+        // frameCount/2 = 3 (0-based) in ascending-frame order, i.e. the 4th
+        // of 7 frames: 885531. Every other member is `unsupported`.
+        let seqFiles = seqRelativePaths.compactMap { fileByRelativePath[$0] }
+        let pendingSeqFiles = seqFiles.filter { $0.thumbState == .pending }
+        XCTAssertEqual(pendingSeqFiles.count, 1, "exactly one middle frame must be pending")
+        XCTAssertEqual(pendingSeqFiles.first?.fileName, "\(seqName).0885531.arx")
+        XCTAssertEqual(seqFiles.filter { $0.thumbState == .unsupported }.count, 6)
+
+        // Every RED part's file.clipId points at the redClip, and is
+        // `pending` like any other video file — no middle-frame restriction.
+        let redRelativePaths = (1...3).map { "B001_C001.RDC/B001_C001_\(String(format: "%03d", $0)).R3D" }
+        let redFiles = redRelativePaths.compactMap { fileByRelativePath[$0] }
+        XCTAssertEqual(redFiles.count, 3)
+        XCTAssertTrue(redFiles.allSatisfy { $0.clipId == redClip.id })
+        XCTAssertTrue(redFiles.allSatisfy { $0.thumbState == .pending })
+
+        // The loose file is unaffected: no clip, normal per-mediaKind thumbState.
+        guard let looseFile = fileByRelativePath["loose.mov"] else { return XCTFail("missing loose.mov") }
+        XCTAssertNil(looseFile.clipId)
+        XCTAssertEqual(looseFile.thumbState, .pending)
+    }
 }
