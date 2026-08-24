@@ -86,16 +86,21 @@ struct JobDetailPane: View {
     let viewModel: TransferViewModel
 
     var body: some View {
-        Group {
-            if let jobId = viewModel.selectedJobId, let job = resolveJob(id: jobId) {
-                JobDetailContent(job: job)
-                    .id(jobId) // fresh state (filter, loaded pages) per job selection
-            } else {
-                Text("No job selected")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(alignment: .leading, spacing: 0) {
+            PaneHeader(title: "Job Detail")
+            Group {
+                if let jobId = viewModel.selectedJobId, let job = resolveJob(id: jobId) {
+                    JobDetailContent(job: job)
+                        .id(jobId) // fresh state (filter, loaded pages) per job selection
+                } else {
+                    Text("No job selected")
+                        .font(Theme.meta)
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
+        .panelBackground()
     }
 
     private func resolveJob(id: String) -> CopyJobRecord? {
@@ -117,7 +122,7 @@ private struct JobDetailContent: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: Theme.s4) {
                 header
                 destinationSection
                 hashSummarySection
@@ -127,7 +132,7 @@ private struct JobDetailContent: View {
                     errorSection
                 }
             }
-            .padding()
+            .padding(Theme.s4)
         }
         .task(id: job.id) { await refreshLoop() }
     }
@@ -135,13 +140,13 @@ private struct JobDetailContent: View {
     // MARK: Sections
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.s1) {
             HStack {
-                Text(job.label).font(.title3.weight(.semibold))
+                Text(job.label).font(.title3.weight(.semibold)).foregroundStyle(Theme.textPrimary)
                 JobStateBadge(state: job.state)
                 Spacer()
                 if isExportingReport {
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.small).tint(Theme.accent)
                 }
                 // V2-M6: report/CSV export makes sense for any job that's
                 // actually finished (completed or failed) — legacy MHL v1
@@ -160,12 +165,12 @@ private struct JobDetailContent: View {
                 .fixedSize()
                 .disabled(job.state != .completed && job.state != .failed)
             }
-            Text(job.sourcePath).font(.caption).foregroundStyle(.secondary)
+            Text(job.sourcePath).font(Theme.meta).foregroundStyle(Theme.textSecondary)
             Text("\(Self.modeLabel(job.mode)) · \(job.filesDone)/\(job.filesTotal) files · " +
                  "\(ByteCountFormatter.string(fromByteCount: job.bytesDone, countStyle: .file)) of " +
                  ByteCountFormatter.string(fromByteCount: job.bytesTotal, countStyle: .file))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(Theme.meta)
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
@@ -181,24 +186,36 @@ private struct JobDetailContent: View {
     }
 
     private var destinationSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Destinations").font(.headline)
+        VStack(alignment: .leading, spacing: Theme.s2) {
+            Text("Destinations").font(Theme.rowTitle).foregroundStyle(Theme.textPrimary)
             if destinations.isEmpty {
                 Text(job.mode == .offload ? "—" : "None (\(Self.modeLabel(job.mode).lowercased()))")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
             } else {
                 ForEach(destinations) { destination in
                     HStack {
                         Text(destination.rootPath)
-                            .font(.system(.callout, design: .monospaced))
+                            .font(Theme.mono)
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                             .textSelection(.enabled)
                         DestinationStatusBadge(status: destination.status)
                         Spacer()
-                        Button("Reveal MHL") { revealMHL(for: destination) }
-                            .controlSize(.small)
-                            .disabled(!mhlFolderExists(for: destination))
+                        Button {
+                            revealMHL(for: destination)
+                        } label: {
+                            Image(systemName: "arrow.up.forward.square")
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(Theme.textSecondary)
+                        .controlSize(.small)
+                        .help("Reveal MHL")
+                        .disabled(!mhlFolderExists(for: destination))
                     }
+                    .padding(Theme.s3)
+                    .elevatedCard()
                 }
             }
         }
@@ -206,8 +223,8 @@ private struct JobDetailContent: View {
 
     private var hashSummarySection: some View {
         Text("Hashed: \(hashedCount) / \(job.filesTotal)")
-            .font(.callout)
-            .foregroundStyle(.secondary)
+            .font(Theme.meta)
+            .foregroundStyle(Theme.textSecondary)
     }
 
     private var filterPicker: some View {
@@ -223,22 +240,32 @@ private struct JobDetailContent: View {
         Table(taskTableModel.tasks) {
             TableColumn("Path") { (task: CopyTaskRecord) in
                 Text(task.relativePath)
+                    .font(Theme.mono)
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .onAppear { taskTableModel.loadMoreIfNeeded(currentItem: task) }
             }
             TableColumn("Size") { (task: CopyTaskRecord) in
                 Text(ByteCountFormatter.string(fromByteCount: task.sizeBytes, countStyle: .file))
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
             }
             TableColumn("State") { (task: CopyTaskRecord) in
                 Text(task.state.rawValue.capitalized)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
             }
             TableColumn("Attempt") { (task: CopyTaskRecord) in
                 Text("\(task.attempt)")
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
             }
             TableColumn("Error") { (task: CopyTaskRecord) in
                 if let errorMessage = task.errorMessage {
-                    Text(errorMessage).foregroundStyle(.red).lineLimit(1)
+                    Text(errorMessage).font(Theme.meta).foregroundStyle(Theme.statusFailed).lineLimit(1)
                 } else {
-                    Text("—").foregroundStyle(.secondary).lineLimit(1)
+                    Text("—").font(Theme.meta).foregroundStyle(Theme.textSecondary).lineLimit(1)
                 }
             }
         }
@@ -246,15 +273,15 @@ private struct JobDetailContent: View {
     }
 
     private var errorSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Errors (\(errorTasks.count))").font(.headline)
-            VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.s2) {
+            Text("Errors (\(errorTasks.count))").font(Theme.rowTitle).foregroundStyle(Theme.textPrimary)
+            VStack(alignment: .leading, spacing: Theme.s1) {
                 ForEach(errorTasks) { task in
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(task.relativePath).font(.caption.weight(.medium))
+                        Text(task.relativePath).font(Theme.mono).foregroundStyle(Theme.textPrimary)
                         Text(task.errorMessage ?? "")
-                            .font(.caption)
-                            .foregroundStyle(.red)
+                            .font(Theme.meta)
+                            .foregroundStyle(Theme.statusFailed)
                     }
                 }
             }

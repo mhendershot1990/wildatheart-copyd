@@ -5,40 +5,87 @@ struct WelcomeView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        VStack(spacing: 24) {
-            VStack(spacing: 8) {
+        VStack(spacing: Theme.s5) {
+            VStack(spacing: Theme.s2) {
+                Image(systemName: "sdcard.fill")
+                    .font(.system(size: 40))
+                    .foregroundStyle(Theme.accent)
                 Text("Offload")
                     .font(.system(size: 34, weight: .bold))
+                    .foregroundStyle(Theme.textPrimary)
                 Text("Open or create a library to get started.")
-                    .foregroundStyle(.secondary)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.s3) {
                 Button("Create Library…") { model.presentCreatePanel() }
                     .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
                 Button("Open Library…") { model.presentOpenPanel() }
+                    .buttonStyle(.bordered)
             }
 
             if !model.recentLibraries.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: Theme.s2) {
                     Text("Recent Libraries")
-                        .font(.headline)
+                        .font(Theme.paneHeader)
+                        .textCase(.uppercase)
+                        .tracking(0.6)
+                        .foregroundStyle(Theme.textSecondary)
                     ForEach(model.recentLibraries, id: \.self) { path in
-                        Button {
-                            model.open(path: path)
-                        } label: {
-                            Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
+                        RecentLibraryRow(path: path) { model.open(path: path) }
                     }
                 }
-                .padding()
+                .padding(Theme.s3)
                 .frame(maxWidth: 420)
-                .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
+                .background(Theme.bgPanel, in: RoundedRectangle(cornerRadius: Theme.rLarge))
             }
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.bgBase)
+    }
+}
+
+/// A hoverable recent-library row: `elevatedCard()`'s base surface, brightened
+/// slightly on hover via an accent-tinted overlay (there's no token for a
+/// hover state specifically, so this reuses `Theme.selection` at a lower
+/// opacity rather than introducing a new color literal).
+private struct RecentLibraryRow: View {
+    let path: String
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: Theme.s2) {
+                Image(systemName: "sdcard")
+                    .foregroundStyle(Theme.textSecondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)
+                        .font(Theme.rowTitle)
+                        .foregroundStyle(Theme.textPrimary)
+                    Text(path)
+                        .font(Theme.meta)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(Theme.s3)
+        }
+        .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.rMed)
+                .fill(Theme.bgElevated)
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.rMed)
+                        .fill(isHovering ? Theme.selection : Color.clear)
+                )
+        )
+        .onHover { isHovering = $0 }
     }
 }

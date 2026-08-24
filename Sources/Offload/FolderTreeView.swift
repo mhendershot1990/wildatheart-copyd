@@ -65,29 +65,41 @@ struct FolderTreeView: View {
     @State private var isExportingReport = false
 
     var body: some View {
-        Group {
-            if let root = tree.value {
-                List {
-                    OutlineGroup([TreeItem.folder(root)], children: \.children) { item in
-                        row(for: item)
-                    }
-                }
-                .listStyle(.sidebar)
-                .overlay(alignment: .bottom) {
-                    if isExportingReport {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("Exporting…").font(.caption)
+        VStack(alignment: .leading, spacing: 0) {
+            PaneHeader(title: "Library")
+            Group {
+                if let root = tree.value {
+                    // V2-M10: native single selection (bound to `AppModel`'s
+                    // existing folder/asset selection via `selectionBinding`
+                    // below) replacing the previous `onTapGesture` +
+                    // manual `.listRowBackground` tint — gets keyboard
+                    // navigation and the platform's own row highlight for
+                    // free, tinted `Theme.accent` via `.tint` below.
+                    List(selection: selectionBinding) {
+                        OutlineGroup([TreeItem.folder(root)], children: \.children) { item in
+                            row(for: item)
+                                .tag(item.id)
                         }
-                        .padding(6)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-                        .padding(.bottom, 6)
                     }
+                    .listStyle(.sidebar)
+                    .tint(Theme.accent)
+                    .overlay(alignment: .bottom) {
+                        if isExportingReport {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("Exporting…").font(.caption)
+                            }
+                            .padding(6)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                            .padding(.bottom, 6)
+                        }
+                    }
+                } else {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .panelBackground()
         .onAppear(perform: startObserving)
         .onDisappear { tree.stop() }
         .alert("New Folder", isPresented: $showNewFolder) {
@@ -127,12 +139,9 @@ struct FolderTreeView: View {
     private func row(for item: TreeItem) -> some View {
         switch item {
         case let .folder(node):
-            let isSelected = model.selectedFolderId == node.folder.id && model.selectedAssetId == nil
             Label(node.folder.name, systemImage: "folder")
                 .padding(.vertical, 2)
                 .contentShape(Rectangle())
-                .listRowBackground(isSelected ? Color.accentColor.opacity(0.15) : Color.clear)
-                .onTapGesture { select(folderId: node.folder.id) }
                 .dropDestination(for: String.self) { items, _ in
                     guard let draggedAssetId = items.first else { return false }
                     moveAsset(draggedAssetId, toFolder: node.folder.id)
@@ -147,7 +156,6 @@ struct FolderTreeView: View {
                 }
 
         case let .asset(asset):
-            let isSelected = model.selectedAssetId == asset.id
             // V2-M2: icon by `AssetKind` — a `.cameraCard` asset (now that
             // `CardDetector` actually produces some) gets the card glyph;
             // a plain `.folder` asset gets a folder glyph instead of always
@@ -155,8 +163,6 @@ struct FolderTreeView: View {
             Label(asset.name, systemImage: asset.kind == .cameraCard ? "sdcard" : "folder")
                 .padding(.vertical, 2)
                 .contentShape(Rectangle())
-                .listRowBackground(isSelected ? Color.accentColor.opacity(0.15) : Color.clear)
-                .onTapGesture { select(assetId: asset.id) }
                 .draggable(asset.id)
                 .contextMenu {
                     Button("Rename") { beginRenameAsset(asset) }
@@ -192,6 +198,28 @@ struct FolderTreeView: View {
     }
 
     // MARK: Selection
+
+    /// Bridges the `List`'s single-selection value (a `TreeItem.id`, i.e.
+    /// `"folder:<id>"`/`"asset:<id>"`) to `AppModel`'s existing dual
+    /// folder/asset selection fields — no new selection state, just a codec
+    /// over the two that already exist.
+    private var selectionBinding: Binding<String?> {
+        Binding(
+            get: {
+                if let assetId = model.selectedAssetId { return "asset:\(assetId)" }
+                if let folderId = model.selectedFolderId { return "folder:\(folderId)" }
+                return nil
+            },
+            set: { newValue in
+                guard let newValue else { return }
+                if newValue.hasPrefix("asset:") {
+                    select(assetId: String(newValue.dropFirst("asset:".count)))
+                } else if newValue.hasPrefix("folder:") {
+                    select(folderId: String(newValue.dropFirst("folder:".count)))
+                }
+            }
+        )
+    }
 
     private func select(folderId: String) {
         model.selectedFolderId = folderId

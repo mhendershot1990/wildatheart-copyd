@@ -26,31 +26,39 @@ struct ClipListTableView: View {
 
     private var nameColumn: some TableColumnContent<ClipRecord, Never> {
         TableColumn("Name") { (clip: ClipRecord) in
-            Text(clip.name).onAppear { model.loadMoreIfNeeded(currentItem: clip) }
+            Text(clip.name)
+                .foregroundStyle(Theme.textPrimary)
+                .onAppear { model.loadMoreIfNeeded(currentItem: clip) }
         }
     }
 
     private var typeColumn: some TableColumnContent<ClipRecord, Never> {
         TableColumn("Type") { (clip: ClipRecord) -> Text in
-            Text(Formatting.clipTypeBadge(clip.clipType)).font(.system(.caption, design: .monospaced))
+            Text(Formatting.clipTypeBadge(clip.clipType))
+                .font(Theme.mono)
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
     private var framesColumn: some TableColumnContent<ClipRecord, Never> {
         TableColumn("Frames") { (clip: ClipRecord) -> Text in
             Text("\(clip.frameCount)")
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
     private var rangeColumn: some TableColumnContent<ClipRecord, Never> {
         TableColumn("Range") { (clip: ClipRecord) -> Text in
             Text(Formatting.frameRange(clip))
+                .font(Theme.mono)
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
     private var sizeColumn: some TableColumnContent<ClipRecord, Never> {
         TableColumn("Size") { (clip: ClipRecord) -> Text in
             Text(ByteCountFormatter.string(fromByteCount: clip.totalBytes, countStyle: .file))
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 }

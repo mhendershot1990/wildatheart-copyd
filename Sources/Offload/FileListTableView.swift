@@ -43,6 +43,7 @@ struct FileListTableView: View {
     private var nameColumn: some TableColumnContent<FileRecord, KeyPathComparator<FileRecord>> {
         TableColumn("Name", value: \FileRecord.fileName) { (file: FileRecord) in
             Text(file.fileName)
+                .foregroundStyle(Theme.textPrimary)
                 .onAppear { model.loadMoreIfNeeded(currentItem: file) }
         }
     }
@@ -50,48 +51,58 @@ struct FileListTableView: View {
     private var sizeColumn: some TableColumnContent<FileRecord, KeyPathComparator<FileRecord>> {
         TableColumn("Size", value: \FileRecord.sizeBytes) { (file: FileRecord) -> Text in
             Text(ByteCountFormatter.string(fromByteCount: file.sizeBytes, countStyle: .file))
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
     private var kindColumn: some TableColumnContent<FileRecord, Never> {
         TableColumn("Kind") { (file: FileRecord) -> Text in
             Text(file.mediaKind.rawValue.capitalized)
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
     private var codecColumn: some TableColumnContent<FileRecord, Never> {
         TableColumn("Codec") { (file: FileRecord) -> Text in
             Text(file.codec ?? "—")
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
     private var resolutionColumn: some TableColumnContent<FileRecord, Never> {
         TableColumn("Resolution") { (file: FileRecord) -> Text in
             Text(file.resolution ?? "—")
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
     private var durationColumn: some TableColumnContent<FileRecord, Never> {
         TableColumn("Duration") { (file: FileRecord) -> Text in
             Text(Formatting.duration(file.durationSec))
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
     private var timecodeColumn: some TableColumnContent<FileRecord, Never> {
         TableColumn("TC") { (file: FileRecord) -> Text in
             Text(file.timecode ?? "—")
+                .font(Theme.mono)
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
     private var hashColumn: some TableColumnContent<FileRecord, Never> {
         TableColumn("xxh64") { (file: FileRecord) in
-            Text(Formatting.shortHash(file.xxh64)).font(.system(.body, design: .monospaced))
+            Text(Formatting.shortHash(file.xxh64))
+                .font(Theme.mono)
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
     private var copiesColumn: some TableColumnContent<FileRecord, Never> {
         TableColumn("Copies") { (file: FileRecord) -> Text in
             Text("\(model.verifiedCounts[file.id] ?? 0)")
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 }

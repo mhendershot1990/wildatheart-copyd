@@ -19,20 +19,26 @@ struct FileDetailPane: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        Group {
-            if model.selectedFileIds.count > 1 {
-                MultiSelectionDetail(records: model.selectedFileRecords)
-            } else if let fileId = model.selectedFileIds.first {
-                SingleFileDetail(fileId: fileId)
-            } else if let clipId = model.selectedClipId {
-                ClipDetail(clipId: clipId)
-            } else {
-                Text("No selection")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(alignment: .leading, spacing: 0) {
+            PaneHeader(title: "File Detail")
+            Group {
+                if model.selectedFileIds.count > 1 {
+                    MultiSelectionDetail(records: model.selectedFileRecords)
+                } else if let fileId = model.selectedFileIds.first {
+                    SingleFileDetail(fileId: fileId)
+                } else if let clipId = model.selectedClipId {
+                    ClipDetail(clipId: clipId)
+                } else {
+                    Text("No selection")
+                        .font(Theme.meta)
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .panelBackground()
     }
 }
 
@@ -60,12 +66,12 @@ private struct ClipDetail: View {
                 .formStyle(.grouped)
                 .frame(maxHeight: 280)
 
-                Divider()
-                Text("Frames").font(.headline).padding(.horizontal).padding(.top, 8).padding(.bottom, 4)
+                PaneHeader(title: "Frames")
                 FileListTableView(model: framesModel)
             } else {
                 Text("No selection")
-                    .foregroundStyle(.secondary)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
                     .padding()
             }
         }
@@ -87,12 +93,12 @@ private struct MultiSelectionDetail: View {
     let records: [FileRecord]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("\(records.count) files selected").font(.headline)
+        VStack(alignment: .leading, spacing: Theme.s3) {
+            Text("\(records.count) files selected").font(Theme.rowTitle).foregroundStyle(Theme.textPrimary)
             let totalBytes = records.reduce(Int64(0)) { $0 + $1.sizeBytes }
             LabeledContent("Total Size", value: ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))
         }
-        .padding()
+        .padding(Theme.s4)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -113,70 +119,106 @@ private struct SingleFileDetail: View {
     var body: some View {
         ScrollView {
             if let detail {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: Theme.s4) {
                     previewArea(for: detail.file)
-
-                    Form {
-                        LabeledContent("Name", value: detail.file.fileName)
-                        LabeledContent("Path", value: detail.file.relativePath)
-                        LabeledContent(
-                            "Size",
-                            value: ByteCountFormatter.string(fromByteCount: detail.file.sizeBytes, countStyle: .file)
-                        )
-                        LabeledContent("Kind", value: detail.file.mediaKind.rawValue.capitalized)
-                        if let codec = detail.file.codec {
-                            LabeledContent("Codec", value: codec)
-                        }
-                        if let resolution = detail.file.resolution {
-                            LabeledContent("Resolution", value: resolution)
-                        }
-                        if let duration = detail.file.durationSec {
-                            LabeledContent("Duration", value: Formatting.duration(duration))
-                        }
-                        if let timecode = detail.file.timecode {
-                            LabeledContent("Timecode", value: timecode)
-                        }
-                        if let hash = detail.file.xxh64 {
-                            LabeledContent("xxh64") {
-                                Text(hash)
-                                    .font(.system(.body, design: .monospaced))
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        if let hashedAt = detail.file.hashedAt {
-                            LabeledContent("Hashed At", value: hashedAt.formatted(date: .abbreviated, time: .standard))
-                        }
-                    }
+                    metadataGrid(for: detail.file)
 
                     if !detail.instances.isEmpty {
-                        Text("Verified Copies").font(.headline)
-                        VStack(alignment: .leading, spacing: 10) {
+                        PaneHeader(title: "Verified Copies")
+                        VStack(alignment: .leading, spacing: Theme.s2) {
                             ForEach(detail.instances, id: \.id) { instance in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(instance.rootPath)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text(Formatting.truncateMiddle(instance.absolutePath))
-                                        .font(.system(.caption, design: .monospaced))
-                                    if let verifiedAt = instance.verifiedAt {
-                                        Text("Verified \(verifiedAt.formatted(date: .abbreviated, time: .shortened))")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
+                                instanceRow(instance)
                             }
                         }
                     }
                 }
-                .padding()
+                .padding(Theme.s3)
             } else {
                 Text("No selection")
-                    .foregroundStyle(.secondary)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
                     .padding()
             }
         }
         .task(id: fileId) { await load() }
         .onDisappear { teardownPlayer() }
+    }
+
+    /// Aligned label/value grid replacing the previous `Form`, per V2-M10's
+    /// token pass — labels in `Theme.meta`/`textSecondary`, values in
+    /// `Theme.rowTitle`/`textPrimary`, the hash row in `Theme.mono`.
+    private func metadataGrid(for file: FileRecord) -> some View {
+        Grid(alignment: .topLeading, horizontalSpacing: Theme.s3, verticalSpacing: Theme.s2) {
+            metadataRow("Name", file.fileName)
+            metadataRow("Path", file.relativePath)
+            metadataRow("Size", ByteCountFormatter.string(fromByteCount: file.sizeBytes, countStyle: .file))
+            metadataRow("Kind", file.mediaKind.rawValue.capitalized)
+            if let codec = file.codec {
+                metadataRow("Codec", codec)
+            }
+            if let resolution = file.resolution {
+                metadataRow("Resolution", resolution)
+            }
+            if let duration = file.durationSec {
+                metadataRow("Duration", Formatting.duration(duration))
+            }
+            if let timecode = file.timecode {
+                metadataRow("Timecode", timecode)
+            }
+            if let hash = file.xxh64 {
+                metadataHashRow("xxh64", hash)
+            }
+            if let hashedAt = file.hashedAt {
+                metadataRow("Hashed At", hashedAt.formatted(date: .abbreviated, time: .standard))
+            }
+        }
+    }
+
+    private func metadataRow(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label)
+                .font(Theme.meta)
+                .foregroundStyle(Theme.textSecondary)
+                .gridColumnAlignment(.trailing)
+            Text(value)
+                .font(Theme.rowTitle)
+                .foregroundStyle(Theme.textPrimary)
+                .gridColumnAlignment(.leading)
+        }
+    }
+
+    private func metadataHashRow(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label)
+                .font(Theme.meta)
+                .foregroundStyle(Theme.textSecondary)
+                .gridColumnAlignment(.trailing)
+            Text(value)
+                .font(Theme.mono)
+                .foregroundStyle(Theme.textPrimary)
+                .textSelection(.enabled)
+                .gridColumnAlignment(.leading)
+        }
+    }
+
+    private func instanceRow(_ instance: FileInstanceRecord) -> some View {
+        VStack(alignment: .leading, spacing: Theme.s1) {
+            Text(instance.rootPath)
+                .font(Theme.meta)
+                .foregroundStyle(Theme.textSecondary)
+            Text(instance.absolutePath)
+                .font(Theme.mono)
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if let verifiedAt = instance.verifiedAt {
+                Text("Verified \(verifiedAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .padding(Theme.s3)
+        .elevatedCard()
     }
 
     private func load() async {
@@ -220,21 +262,28 @@ private struct SingleFileDetail: View {
         player = nil
     }
 
+    /// V2-M10: fills the pane's width (minus the pane's own `Theme.s3`
+    /// padding) at a fixed 16:9 aspect, replacing the previous fixed
+    /// 280pt-wide frame — same treatment for the live player and the
+    /// static thumbnail/icon fallback, so switching between them doesn't
+    /// change the preview's footprint.
     @ViewBuilder
     private func previewArea(for file: FileRecord) -> some View {
         if let player {
             VideoPlayer(player: player)
-                .frame(width: 280, height: 280 * 9 / 16)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Theme.bgElevated))
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .background(RoundedRectangle(cornerRadius: Theme.rMed).fill(Theme.bgElevated))
         } else {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Theme.s2) {
                 thumbnailOrIcon(for: file)
-                    .frame(width: 200, height: 140)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.25)))
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .frame(maxWidth: .infinity)
+                    .background(RoundedRectangle(cornerRadius: Theme.rMed).fill(Theme.bgElevated))
                 if file.mediaKind == .video, checkedPlayability {
                     Text("Preview not supported (RAW/unsupported codec)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(Theme.meta)
+                        .foregroundStyle(Theme.textSecondary)
                 }
             }
         }
@@ -249,12 +298,12 @@ private struct SingleFileDetail: View {
             } else {
                 Image(systemName: Formatting.symbolName(for: file.mediaKind))
                     .font(.system(size: 48))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.textSecondary)
             }
         } else {
             Image(systemName: Formatting.symbolName(for: file.mediaKind))
                 .font(.system(size: 48))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 }

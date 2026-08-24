@@ -25,33 +25,42 @@ struct MetadataView: View {
 
                 Section("By Media Kind") {
                     if aggregate.countsByMediaKind.isEmpty {
-                        Text("—").foregroundStyle(.secondary)
+                        Text("—").foregroundStyle(Theme.textSecondary)
                     } else {
                         ForEach(
                             aggregate.countsByMediaKind.sorted { $0.key.rawValue < $1.key.rawValue },
                             id: \.key
                         ) { kind, count in
-                            LabeledContent(kind.rawValue.capitalized, value: "\(count)")
+                            LabeledContent(kind.rawValue.capitalized) {
+                                Text("\(count)").font(Theme.mono).foregroundStyle(Theme.textPrimary)
+                            }
                         }
                     }
                 }
 
                 Section("Integrity") {
-                    LabeledContent(
-                        "Hashed",
-                        value: "\(aggregate.hashedCount) (\(Formatting.percent(aggregate.hashedCount, aggregate.fileCount)))"
-                    )
-                    LabeledContent(
-                        "Verified Copies",
-                        value: "\(aggregate.verifiedFileCount) (\(Formatting.percent(aggregate.verifiedFileCount, aggregate.fileCount)))"
-                    )
+                    LabeledContent("Hashed") {
+                        Text(
+                            "\(aggregate.hashedCount) (\(Formatting.percent(aggregate.hashedCount, aggregate.fileCount)))"
+                        )
+                        .font(Theme.mono)
+                        .foregroundStyle(Theme.textPrimary)
+                    }
+                    LabeledContent("Verified Copies") {
+                        Text(
+                            "\(aggregate.verifiedFileCount) (\(Formatting.percent(aggregate.verifiedFileCount, aggregate.fileCount)))"
+                        )
+                        .font(Theme.mono)
+                        .foregroundStyle(Theme.textPrimary)
+                    }
                 }
             }
             .formStyle(.grouped)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         } else {
             Text("No selection")
-                .foregroundStyle(.secondary)
+                .font(Theme.meta)
+                .foregroundStyle(Theme.textSecondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

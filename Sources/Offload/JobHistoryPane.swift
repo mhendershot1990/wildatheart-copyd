@@ -8,26 +8,27 @@ struct JobHistoryPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("History")
-                .font(.headline)
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
+            PaneHeader(title: "History")
 
             let jobs = viewModel.history.value ?? []
             if jobs.isEmpty {
                 Text("No finished jobs yet")
-                    .foregroundStyle(.secondary)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else {
                 List(jobs, id: \.id, selection: selectionBinding) { job in
                     HistoryJobRow(job: job, viewModel: viewModel)
                         .tag(job.id)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
                 }
                 .listStyle(.inset)
+                .scrollContentBackground(.hidden)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .panelBackground()
     }
 
     private var selectionBinding: Binding<String?> {
@@ -42,32 +43,40 @@ private struct HistoryJobRow: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.s2) {
             HStack {
-                Text(job.label).font(.headline)
+                Text(job.label).font(Theme.rowTitle).foregroundStyle(Theme.textPrimary)
                 Spacer()
                 JobStateBadge(state: job.state)
             }
             if let finishedAt = job.finishedAt {
                 Text("Finished \(finishedAt.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
             }
             if let errorSummary = job.errorSummary {
                 Text(errorSummary)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.statusFailed)
                     .lineLimit(2)
             }
             HStack {
                 Spacer()
-                Button("Re-run") { rerun() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(viewModel.busyJobIds.contains(job.id) || model.engine == nil || model.queries == nil)
+                Button {
+                    rerun()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(Theme.textSecondary)
+                .controlSize(.small)
+                .help("Re-run")
+                .disabled(viewModel.busyJobIds.contains(job.id) || model.engine == nil || model.queries == nil)
             }
         }
-        .padding(.vertical, 4)
+        .padding(Theme.s3)
+        .elevatedCard()
+        .padding(.vertical, Theme.s1)
     }
 
     private func rerun() {

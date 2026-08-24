@@ -66,46 +66,55 @@ struct NewOffloadSheet: View {
     private let settings = AppSettings.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("New Offload").font(.title2.weight(.semibold))
+        VStack(alignment: .leading, spacing: 0) {
+            Text("New Offload")
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .padding(.horizontal, 20)
+                .padding(.top, 20)
+                .padding(.bottom, Theme.s3)
 
-            Form {
-                presetSection
-                sourceSection
-                Picker("Mode", selection: $mode) {
-                    Text("Copy to destinations (offload)").tag(JobMode.offload)
-                    Text("Index in place (no copy)").tag(JobMode.index)
-                }
-                .pickerStyle(.radioGroup)
+            ScrollView {
+                Form {
+                    presetSection
+                    sourceSection
+                    Picker("Mode", selection: $mode) {
+                        Text("Copy to destinations (offload)").tag(JobMode.offload)
+                        Text("Index in place (no copy)").tag(JobMode.index)
+                    }
+                    .pickerStyle(.radioGroup)
 
-                if mode == .offload {
-                    destinationsSection
-                }
+                    if mode == .offload {
+                        destinationsSection
+                    }
 
-                hashOptionsSection
-                filtersSection
+                    hashOptionsSection
+                    filtersSection
 
-                TextField("Label", text: $label)
+                    TextField("Label", text: $label)
 
-                Picker("Library folder", selection: $targetFolderId) {
-                    ForEach(folderEntries) { entry in
-                        Text(entry.displayName).tag(entry.id)
+                    Picker("Library folder", selection: $targetFolderId) {
+                        ForEach(folderEntries) { entry in
+                            Text(entry.displayName).tag(entry.id)
+                        }
                     }
                 }
+                .padding(.horizontal, 20)
             }
 
-            Spacer(minLength: 0)
+            Divider()
 
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button(mode == .offload ? "Start Offload" : "Start Indexing") { submit() }
                     .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
                     .disabled(!canSubmit || isSubmitting)
             }
+            .padding(20)
         }
-        .padding(20)
-        .frame(width: 520, height: 640)
+        .frame(minWidth: 560, idealWidth: 620, minHeight: 560, idealHeight: 680)
         .onAppear {
             loadFolderTree()
             seedDefaultsFromSettings()
@@ -143,6 +152,20 @@ struct NewOffloadSheet: View {
         guard source != nil else { return false }
         if mode == .offload, destinations.isEmpty { return false }
         return !label.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    // MARK: Section header styling
+
+    /// V2-M10: `PaneHeader`-style typography (small, uppercase, letter-spaced,
+    /// `textSecondary`) for a `Form`'s `Section` header — no rule needed here
+    /// (unlike `PaneHeader` itself), since `Form` already draws its own
+    /// section separation.
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(Theme.paneHeader)
+            .textCase(.uppercase)
+            .tracking(0.6)
+            .foregroundStyle(Theme.textSecondary)
     }
 
     // MARK: V2-M7 §4 — offload presets
@@ -245,7 +268,7 @@ struct NewOffloadSheet: View {
     // MARK: Source
 
     private var sourceSection: some View {
-        Section("Source") {
+        Section {
             Picker("Volume", selection: $selectedVolume) {
                 Text("Choose…").tag(Optional<URL>.none)
                 ForEach(mountedVolumes, id: \.self) { volume in
@@ -259,15 +282,15 @@ struct NewOffloadSheet: View {
             HStack {
                 Button("Choose Folder…") { chooseSourceFolder() }
                 Text(source?.path ?? "No source selected")
-                    .foregroundStyle(source == nil ? .secondary : .primary)
+                    .foregroundStyle(source == nil ? Theme.textSecondary : Theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
 
             if let cardDetection, cardDetection.isCameraCard {
                 Text("\(Self.vendorBadge(cardDetection.vendor)) camera card · Reel \(cardDetection.reelName ?? "unknown")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
             }
 
             // V2-M7 §1: only offered when `source` is itself a mounted
@@ -276,6 +299,8 @@ struct NewOffloadSheet: View {
             if sourceIsVolumeRoot {
                 Toggle("Eject source when done", isOn: $ejectSourceWhenDone)
             }
+        } header: {
+            sectionHeader("Source")
         }
     }
 
@@ -318,22 +343,37 @@ struct NewOffloadSheet: View {
     // MARK: Destinations
 
     private var destinationsSection: some View {
-        Section("Destinations") {
+        Section {
             ForEach(destinations, id: \.self) { destination in
                 HStack {
-                    Text(destination.path).lineLimit(1).truncationMode(.middle)
+                    Text(destination.path)
+                        .font(Theme.mono)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     Spacer()
-                    Button("Remove") { destinations.removeAll { $0 == destination } }
+                    Button {
+                        destinations.removeAll { $0 == destination }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(Theme.textSecondary)
+                    .help("Remove")
                 }
+                .padding(Theme.s2)
+                .elevatedCard()
             }
             Button("Add Destination…") { addDestination() }
 
             TextField("Subfolder template (optional, e.g. {reel}/{date})", text: $subfolderTemplate)
             if !renderedSubfolder.isEmpty {
                 Text("→ …/\(renderedSubfolder)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
             }
+        } header: {
+            sectionHeader("Destinations")
         }
     }
 
@@ -373,7 +413,7 @@ struct NewOffloadSheet: View {
     /// records, MHL manifests) already depends on. The other algorithms are
     /// opt-in extras layered on top.
     private var hashOptionsSection: some View {
-        Section("Hashing") {
+        Section {
             HStack(spacing: 16) {
                 Toggle("xxh64", isOn: .constant(true)).disabled(true)
                 ForEach(Self.optionalAlgorithms, id: \.self) { algo in
@@ -385,6 +425,8 @@ struct NewOffloadSheet: View {
                 Text("Paranoid (re-read source)").tag(VerifyMode.paranoid)
             }
             .pickerStyle(.radioGroup)
+        } header: {
+            sectionHeader("Hashing")
         }
     }
 
@@ -400,8 +442,8 @@ struct NewOffloadSheet: View {
             TextField("Exclude (comma-separated globs)", text: $excludeText)
             Toggle("Skip hidden files", isOn: $skipHidden)
             Text("Globs match a file's path relative to the source, e.g. \"A001/*\" or \"*.tmp\".")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(Theme.meta)
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 

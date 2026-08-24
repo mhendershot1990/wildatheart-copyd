@@ -13,9 +13,15 @@ struct FileThumbnailGridView: View {
 
     @Environment(AppModel.self) private var appModel
 
+    /// V2-M10: the anchor for a shift-click range — the file id a plain or
+    /// cmd-click most recently landed on. Range selection is computed against
+    /// `model.files`' own order (the model's current item order), matching
+    /// `FileListTableView`'s `Table` multi-select semantics.
+    @State private var anchorFileId: String?
+
     var body: some View {
         ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 12)], spacing: 12) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: Theme.s3)], spacing: Theme.s3) {
                 ForEach(model.files) { file in
                     ThumbnailCell(
                         file: file,
@@ -26,13 +32,40 @@ struct FileThumbnailGridView: View {
                     .onAppear { model.loadMoreIfNeeded(currentItem: file) }
                 }
             }
-            .padding(12)
+            .padding(Theme.s3)
         }
     }
 
+    /// V2-M10 behavior fix: cmd-click toggles `file` in/out of the current
+    /// selection; shift-click selects the contiguous range between the last
+    /// anchor and `file` (ordered by `model.files`, not click order); a plain
+    /// click replaces the selection with just `file` and becomes the new
+    /// anchor — the same semantics `Table`'s built-in multi-select already
+    /// gives `FileListTableView` for free.
     private func select(_ file: FileRecord) {
-        appModel.selectedFileIds = [file.id]
-        appModel.selectedFileRecords = [file]
+        let modifiers = NSEvent.modifierFlags
+        if modifiers.contains(.shift), let anchorFileId,
+           let anchorIndex = model.files.firstIndex(where: { $0.id == anchorFileId }),
+           let targetIndex = model.files.firstIndex(where: { $0.id == file.id }) {
+            let range = anchorIndex <= targetIndex ? anchorIndex...targetIndex : targetIndex...anchorIndex
+            let selected = Array(model.files[range])
+            appModel.selectedFileIds = Set(selected.map(\.id))
+            appModel.selectedFileRecords = selected
+        } else if modifiers.contains(.command) {
+            var ids = appModel.selectedFileIds
+            if ids.contains(file.id) {
+                ids.remove(file.id)
+            } else {
+                ids.insert(file.id)
+            }
+            appModel.selectedFileIds = ids
+            appModel.selectedFileRecords = model.files.filter { ids.contains($0.id) }
+            anchorFileId = file.id
+        } else {
+            appModel.selectedFileIds = [file.id]
+            appModel.selectedFileRecords = [file]
+            anchorFileId = file.id
+        }
     }
 }
 
@@ -42,40 +75,60 @@ private struct ThumbnailCell: View {
     let isSelected: Bool
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: Theme.s2) {
             thumbnailImage
-                .frame(width: 140, height: 100)
-                .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary.opacity(0.25)))
             Text(file.fileName)
-                .font(.caption)
+                .font(Theme.meta)
+                .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
-        .padding(8)
+        .padding(Theme.s2)
         .background(
-            isSelected ? Color.accentColor.opacity(0.18) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: Theme.rMed)
+                .fill(isSelected ? Theme.selection : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.rMed)
+                .strokeBorder(isSelected ? Theme.accent : Color.clear, lineWidth: 2)
         )
         .contentShape(Rectangle())
     }
 
+    /// V2-M10: fills the grid track's full width at a fixed 10:7 aspect
+    /// (replacing the previous 140pt-pinned image sitting inside a
+    /// 160pt-adaptive track) — a `GeometryReader` hands the image its exact
+    /// box so it can `.scaledToFill()` + `.clipped()` into it, while the
+    /// outer `aspectRatio`/`frame(maxWidth:)` pair is what actually claims
+    /// the track's full width and derives the box's height from it.
     @ViewBuilder
     private var thumbnailImage: some View {
-        if let thumbnailsURL {
-            let url = thumbnailsURL.appendingPathComponent("\(file.id).heic")
-            if FileManager.default.fileExists(atPath: url.path), let image = NSImage(contentsOf: url) {
-                Image(nsImage: image).resizable().scaledToFit()
+        GeometryReader { proxy in
+            if let thumbnailsURL {
+                let url = thumbnailsURL.appendingPathComponent("\(file.id).heic")
+                if FileManager.default.fileExists(atPath: url.path), let image = NSImage(contentsOf: url) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                } else {
+                    icon
+                }
             } else {
                 icon
             }
-        } else {
-            icon
         }
+        .aspectRatio(10.0 / 7.0, contentMode: .fit)
+        .frame(maxWidth: .infinity)
+        .background(Theme.bgElevated)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.rMed))
     }
 
     private var icon: some View {
         Image(systemName: Formatting.symbolName(for: file.mediaKind))
             .font(.system(size: 32))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Theme.textSecondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

@@ -14,7 +14,7 @@ struct ClipThumbnailGridView: View {
     let onSelectClip: (ClipRecord) -> Void
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 12)], spacing: 12) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: Theme.s3)], spacing: Theme.s3) {
             ForEach(model.clips) { clip in
                 ClipThumbnailCell(clip: clip, queries: queries, thumbnailsURL: thumbnailsURL)
                     .onTapGesture { onSelectClip(clip) }
@@ -32,42 +32,55 @@ private struct ClipThumbnailCell: View {
     @State private var representativeFileId: String?
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: Theme.s2) {
             thumbnailImage
-                .frame(width: 140, height: 100)
-                .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary.opacity(0.25)))
             VStack(spacing: 2) {
                 Text(clip.name)
-                    .font(.caption)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text("\(Formatting.clipTypeBadge(clip.clipType)) · \(clip.frameCount) frame\(clip.frameCount == 1 ? "" : "s")")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.mono)
+                    .foregroundStyle(Theme.textSecondary)
             }
         }
-        .padding(8)
+        .padding(Theme.s2)
         .contentShape(Rectangle())
         .task(id: clip.id) { representativeFileId = try? queries?.middleFrameFile(clipId: clip.id)?.id }
     }
 
+    /// V2-M10: same fill-width/fixed-10:7-aspect/rMed-corner treatment as
+    /// `FileThumbnailGridView`'s cells — see that file's `thumbnailImage` doc
+    /// for why the `GeometryReader` + outer `aspectRatio` pairing is needed.
     @ViewBuilder
     private var thumbnailImage: some View {
-        if let thumbnailsURL, let representativeFileId {
-            let url = thumbnailsURL.appendingPathComponent("\(representativeFileId).heic")
-            if FileManager.default.fileExists(atPath: url.path), let image = NSImage(contentsOf: url) {
-                Image(nsImage: image).resizable().scaledToFit()
+        GeometryReader { proxy in
+            if let thumbnailsURL, let representativeFileId {
+                let url = thumbnailsURL.appendingPathComponent("\(representativeFileId).heic")
+                if FileManager.default.fileExists(atPath: url.path), let image = NSImage(contentsOf: url) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                } else {
+                    icon
+                }
             } else {
                 icon
             }
-        } else {
-            icon
         }
+        .aspectRatio(10.0 / 7.0, contentMode: .fit)
+        .frame(maxWidth: .infinity)
+        .background(Theme.bgElevated)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.rMed))
     }
 
     private var icon: some View {
         Image(systemName: Formatting.symbolName(for: clip.clipType))
             .font(.system(size: 32))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Theme.textSecondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

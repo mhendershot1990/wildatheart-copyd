@@ -15,8 +15,8 @@ struct SettingsView: View {
             Section("Identity") {
                 TextField("Operator name", text: $settings.operatorName)
                 Text("Recorded as the ASC-MHL manifest's operator, alongside this Mac's hostname.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
             }
 
             Section("New offload defaults") {
@@ -55,8 +55,8 @@ struct SettingsView: View {
                 }
                 Toggle("Allow jobs sharing a source to run in parallel", isOn: $settings.allowSharedSourceParallelJobs)
                 Text("Performance changes take effect the next time a library is opened.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.meta)
+                    .foregroundStyle(Theme.textSecondary)
             }
 
             Section("Notifications") {
@@ -65,7 +65,7 @@ struct SettingsView: View {
                 Toggle("Job suspended (volume removed)", isOn: $settings.notifyOnSuspended)
             }
         }
-        .padding(20)
+        .padding(Theme.s4)
         .frame(width: 460)
         .fixedSize(horizontal: false, vertical: true)
     }
