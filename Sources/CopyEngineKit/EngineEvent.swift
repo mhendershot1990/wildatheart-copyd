@@ -42,4 +42,10 @@ public struct FileFinishedEvent: Sendable, Equatable {
     public var sourceHashes: [String: String]
     public var destinations: [Destination]
     public var errorMessage: String?
+    /// wah-copyd (M3): `FileFailureKind.rawValue` for classifiable failures.
+    public var failureKind: String? = nil
+    /// wah-copyd (M3): bytes skipped by resuming from a checkpoint.
+    public var resumedFromOffset: Int64 = 0
+    /// wah-copyd (M3): non-fatal notes (e.g. a rejected resume checkpoint).
+    public var notes: [String] = []
 }

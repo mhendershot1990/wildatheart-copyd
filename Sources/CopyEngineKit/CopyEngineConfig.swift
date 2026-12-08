@@ -165,6 +165,12 @@ public struct CopyEngineConfig: Sendable {
     /// tests may inject a small pool to observe the bound.
     public var bufferPool: BufferPool
 
+    /// wah-copyd (M3): how many bytes are written between resume checkpoints
+    /// (each one flushes the partial files and records the offset). Files
+    /// smaller than this never checkpoint, so a stop still deletes their
+    /// partials — they're cheap to redo. Default 256 MiB.
+    public var checkpointInterval: Int64
+
     public init(
         chunkSize: Int = 8 * 1024 * 1024,
         maxConcurrentFiles: Int = 4,
@@ -185,7 +191,8 @@ public struct CopyEngineConfig: Sendable {
         preSourceReReadHook: (@Sendable (URL) -> Void)? = nil,
         operatorName: String? = nil,
         eventSink: (@Sendable (EngineEvent) -> Void)? = nil,
-        bufferPool: BufferPool = .shared
+        bufferPool: BufferPool = .shared,
+        checkpointInterval: Int64 = 256 << 20
     ) {
         self.chunkSize = chunkSize
         self.maxConcurrentFiles = maxConcurrentFiles
@@ -202,6 +209,7 @@ public struct CopyEngineConfig: Sendable {
         self.operatorName = operatorName
         self.eventSink = eventSink
         self.bufferPool = bufferPool
+        self.checkpointInterval = checkpointInterval
     }
 }
 

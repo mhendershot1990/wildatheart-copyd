@@ -35,6 +35,9 @@ extension CopydServer {
                 return object
             }
             if let error = file.errorMessage { payload["error"] = error }
+            if let kind = file.failureKind { payload["failureKind"] = kind }
+            if file.resumedFromOffset > 0 { payload["resumedFromOffset"] = file.resumedFromOffset }
+            if !file.notes.isEmpty { payload["notes"] = file.notes }
             var line = payload
             line["event"] = "fileFinished"
             out.send(line)

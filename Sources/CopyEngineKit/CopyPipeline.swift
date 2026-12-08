@@ -74,6 +74,21 @@ struct FileCopyOutcome: Sendable {
     /// every attempt succeeded.
     let attributeNotes: [String]
 
+    /// wah-copyd (M3): what kind of failure `writeFailure` is (source
+    /// changed, unreadable, …); `nil` for ordinary destination failures.
+    var failureKind: FileFailureKind? = nil
+
+    /// wah-copyd (M3): bytes skipped because the file resumed from a
+    /// checkpoint (0 = copied from the start).
+    var resumedFromOffset: Int64 = 0
+
+    /// wah-copyd (M3): on a stop, whether the `.copying` partials were kept
+    /// for a later resume (only once a checkpoint has been recorded).
+    var keptPartial: Bool = false
+
+    /// wah-copyd (M3): non-fatal notes, e.g. "resume checkpoint rejected".
+    var notes: [String] = []
+
     /// Convenience: the always-present `.xxh64` digest from the source pass,
     /// or `""` if `sourceHashes` is empty (a `writeFailure`/`stopped` outcome).
     var sourceHash: String { sourceHashes[.xxh64] ?? "" }
@@ -100,23 +115,36 @@ enum CopyPipeline {
         verifyMode: VerifyMode,
         preserveAttributes: AttributePreservation = .datesPerms,
         config: CopyEngineConfig,
+        expectedSource: ExpectedSource? = nil,
+        resume: ResumePoint? = nil,
+        onCheckpoint: ((ResumePoint) -> Void)? = nil,
         onProgress: @escaping @Sendable (Int64) -> Void
     ) -> FileCopyOutcome {
         let fm = FileManager.default
         let chunkSize = config.chunkSize
 
-        let sourceFD = open(sourcePath, O_RDONLY)
-        guard sourceFD >= 0 else {
-            return FileCopyOutcome(
-                sourceHashes: [:],
-                destinationResults: [],
-                writeFailure: "could not open source file at \(sourcePath)",
-                stopped: false,
-                paranoidMismatch: nil,
-                attributeNotes: []
+        func sourceFailure(_ message: String, _ kind: FileFailureKind) -> FileCopyOutcome {
+            FileCopyOutcome(
+                sourceHashes: [:], destinationResults: [], writeFailure: message, stopped: false,
+                paranoidMismatch: nil, attributeNotes: [], failureKind: kind
             )
         }
+
+        let sourceFD = open(sourcePath, O_RDONLY)
+        guard sourceFD >= 0 else {
+            return sourceFailure("could not open source file at \(sourcePath)", .sourceOpenError)
+        }
         defer { close(sourceFD) }
+
+        // wah-copyd (M3) source verification, part 1: the file must still be
+        // what the scan saw. Copying a file that changed after registration
+        // would silently diverge from the manifest the server reconciles.
+        guard let sourceIdentity = SourceIdentity.of(fd: sourceFD) else {
+            return sourceFailure("could not stat source file at \(sourcePath)", .sourceOpenError)
+        }
+        if let mismatch = expectedSource?.mismatch(with: sourceIdentity) {
+            return sourceFailure("source changed: \(mismatch)", .sourceChanged)
+        }
 
         // wah-copyd (M2): large files bypass the page cache (see
         // `PosixIO.noCacheThreshold`), and every buffer this file needs — the
@@ -150,9 +178,40 @@ enum CopyPipeline {
             }
         }
 
+        // wah-copyd (M3): a checkpoint is only usable if the source is
+        // byte-for-byte the same file (identity) and every destination still
+        // has a partial at least that long. Prefix hashes are checked below.
+        var notes: [String] = []
+        var resumeOffset: Int64 = 0
+        if let resume, resume.offset > 0, !destinations.isEmpty {
+            let partialsLongEnough = destinations.allSatisfy { target in
+                let temp = URL(fileURLWithPath: target.rootPath).appendingPathComponent(relativePath)
+                    .appendingPathExtension("copying")
+                let size = (try? fm.attributesOfItem(atPath: temp.path)[.size] as? NSNumber)?.int64Value ?? -1
+                return size >= resume.offset
+            }
+            if resume.source != sourceIdentity {
+                notes.append("resume checkpoint ignored: source changed since it was recorded")
+            } else if !partialsLongEnough {
+                notes.append("resume checkpoint ignored: a partial destination file is missing or short")
+            } else {
+                resumeOffset = resume.offset
+            }
+        }
+
         for target in destinations {
             let finalURL = URL(fileURLWithPath: target.rootPath).appendingPathComponent(relativePath)
             let tempURL = finalURL.appendingPathExtension("copying")
+
+            if resumeOffset > 0, config.destinationWriteFailureHook?(finalURL) != true {
+                let fd = open(tempURL.path, O_WRONLY)
+                if fd >= 0 {
+                    if bypassCache { PosixIO.setNoCache(fd) }
+                    opened.append(OpenDestination(target: target, tempURL: tempURL, finalURL: finalURL, fd: fd))
+                    continue
+                }
+                // Fall through: opened fresh (truncated) like any other file.
+            }
 
             if config.destinationWriteFailureHook?(finalURL) == true {
                 earlyFailures.append(
@@ -184,8 +243,34 @@ enum CopyPipeline {
             }
         }
 
-        let hasher = MultiHasher(hashAlgorithms)
+        var hasher = MultiHasher(hashAlgorithms)
         var stoppedDuringCopy = false
+
+        if resumeOffset > 0 {
+            let resumable = earlyFailures.isEmpty && opened.count == destinations.count
+                && Self.prefixesMatch(
+                    sourceFD: sourceFD, destinationFDs: opened.map(\.tempURL.path), length: resumeOffset,
+                    hasher: hasher, buffers: buffers
+                )
+            if resumable {
+                for o in opened {
+                    _ = ftruncate(o.fd, off_t(resumeOffset))
+                    _ = lseek(o.fd, off_t(resumeOffset), SEEK_SET)
+                }
+                onProgress(resumeOffset)
+            } else {
+                notes.append("resume checkpoint rejected: partial data didn't match the source; restarted")
+                for o in opened {
+                    _ = ftruncate(o.fd, 0)
+                    _ = lseek(o.fd, 0, SEEK_SET)
+                }
+                resumeOffset = 0
+                hasher = MultiHasher(hashAlgorithms)
+            }
+        }
+        let checkpointInterval = max(Int64(chunkSize), config.checkpointInterval)
+        var bytesWritten = resumeOffset
+        var lastCheckpoint: Int64 = resumeOffset
 
         // V2-M8 read-ahead double buffering: a background, one-at-a-time slot
         // that reads + hashes the NEXT chunk from the source while THIS chunk is
@@ -200,15 +285,18 @@ enum CopyPipeline {
         final class ReadAheadSlot: @unchecked Sendable {
             let buffer: ChunkBuffer
             var error: Error?
+            /// Source offset this slot's bytes were read from.
+            var offset: Int64 = 0
 
             init(buffer: ChunkBuffer) {
                 self.buffer = buffer
             }
 
-            func fill(from fd: Int32, hasher: MultiHasher) {
+            func fill(from fd: Int32, at offset: Int64, hasher: MultiHasher) {
                 error = nil
+                self.offset = offset
                 do {
-                    try PosixIO.fill(buffer, from: fd)
+                    try PosixIO.fill(buffer, from: fd, at: offset)
                     if buffer.count > 0 { hasher.update(buffer.bytes) }
                 } catch {
                     buffer.count = 0
@@ -217,10 +305,11 @@ enum CopyPipeline {
             }
         }
 
+        let runHasher = hasher
         do {
             var pending = ReadAheadSlot(buffer: buffers[0])
             var spare = ReadAheadSlot(buffer: buffers[1])
-            pending.fill(from: sourceFD, hasher: hasher)
+            pending.fill(from: sourceFD, at: resumeOffset, hasher: runHasher)
 
             while true {
                 // Cooperative pause/cancel: `CopyEngine` sets this job's stop flag,
@@ -259,8 +348,9 @@ enum CopyPipeline {
                     let group = DispatchGroup()
                     readAheadGroup = group
                     group.enter()
+                    let nextOffset = pending.offset + Int64(chunk.count)
                     DispatchQueue.global(qos: .utility).async {
-                        nextSlot.fill(from: sourceFD, hasher: hasher)
+                        nextSlot.fill(from: sourceFD, at: nextOffset, hasher: runHasher)
                         group.leave()
                     }
                 }
@@ -325,6 +415,17 @@ enum CopyPipeline {
 
                 readAheadGroup?.wait()
 
+                // wah-copyd (M3): checkpoint. Once enough new bytes are on
+                // every destination, flush them and record the offset, so a
+                // pause, crash or unplugged drive can resume from here.
+                bytesWritten += Int64(chunk.count)
+                if let onCheckpoint, !opened.isEmpty, earlyFailures.isEmpty,
+                   bytesWritten - lastCheckpoint >= checkpointInterval {
+                    for o in opened { config.syncOperations(o.fd, .fsync) }
+                    onCheckpoint(ResumePoint(offset: bytesWritten, source: sourceIdentity))
+                    lastCheckpoint = bytesWritten
+                }
+
                 onProgress(Int64(chunk.count))
                 config.onChunk?()
 
@@ -342,7 +443,8 @@ enum CopyPipeline {
                 writeFailure: "read error: \(error)",
                 stopped: false,
                 paranoidMismatch: nil,
-                attributeNotes: []
+                attributeNotes: [],
+                failureKind: .sourceReadError
             )
         }
 
@@ -351,11 +453,18 @@ enum CopyPipeline {
             // and deleting them is the whole cleanup. The task goes back to `pending`,
             // discarding any early per-destination failures too: a stop means "redo
             // this task from scratch" for every destination, not "some already failed".
+            //
+            // wah-copyd (M3): unless a checkpoint was recorded for this file —
+            // then every destination's partial is kept so `resume` continues
+            // from `lastCheckpoint` instead of byte 0. Bytes written after the
+            // checkpoint are discarded on resume (truncate), so stopping
+            // mid-chunk is safe.
             for o in opened { close(o.fd) }
-            cleanupTemps()
+            let keep = lastCheckpoint > 0 && earlyFailures.isEmpty && opened.count == destinations.count
+            if !keep { cleanupTemps() }
             return FileCopyOutcome(
                 sourceHashes: [:], destinationResults: [], writeFailure: nil, stopped: true, paranoidMismatch: nil,
-                attributeNotes: []
+                attributeNotes: [], keptPartial: keep, notes: notes
             )
         }
 
@@ -379,6 +488,17 @@ enum CopyPipeline {
                 break
             }
             close(o.fd)
+        }
+
+        // wah-copyd (M3) source verification, part 2: the source must not
+        // have changed while it was being read (same size, mtime, inode), and
+        // exactly its size must have been read. Otherwise the copies are of
+        // a moving target and the hashes describe neither version.
+        if let after = SourceIdentity.of(fd: sourceFD), after != sourceIdentity || bytesWritten != sourceIdentity.size {
+            cleanupTemps()
+            return sourceFailure(
+                "source changed while it was being copied (read \(bytesWritten) of \(after.size) bytes)", .sourceChanged
+            )
         }
         let sourceHashes = hasher.finalizeHex()
 
@@ -496,12 +616,25 @@ enum CopyPipeline {
             // (verified or not yet checked) is deleted, not just `.copying` temps.
             // Early (open/write/rename) failures are discarded too, same reasoning
             // as the `stoppedDuringCopy` branch above.
-            for o in renamed {
-                try? fm.removeItem(at: o.finalURL)
+            //
+            // wah-copyd (M3): for a file big enough to checkpoint, the copies are
+            // complete — only verification was interrupted — so they're renamed
+            // back to `.copying` and checkpointed at full length; the resume then
+            // just re-checks the prefix (= whole file) and goes straight to verify.
+            let keep = onCheckpoint != nil && earlyFailures.isEmpty && renamed.count == destinations.count
+                && sourceIdentity.size >= max(Int64(chunkSize), config.checkpointInterval)
+                && renamed.allSatisfy { (try? fm.moveItem(at: $0.finalURL, to: $0.tempURL)) != nil }
+            if keep {
+                onCheckpoint?(ResumePoint(offset: sourceIdentity.size, source: sourceIdentity))
+            } else {
+                for o in renamed {
+                    try? fm.removeItem(at: o.finalURL)
+                    try? fm.removeItem(at: o.tempURL)
+                }
             }
             return FileCopyOutcome(
                 sourceHashes: sourceHashes, destinationResults: [], writeFailure: nil, stopped: true, paranoidMismatch: nil,
-                attributeNotes: []
+                attributeNotes: [], keptPartial: keep, notes: notes
             )
         }
 
@@ -544,8 +677,43 @@ enum CopyPipeline {
             writeFailure: nil,
             stopped: false,
             paranoidMismatch: paranoidMismatch,
-            attributeNotes: attributeNotes
+            attributeNotes: attributeNotes,
+            failureKind: paranoidMismatch != nil ? .paranoidMismatch : nil,
+            resumedFromOffset: resumeOffset,
+            notes: notes
         )
+    }
+
+    /// wah-copyd (M3): before resuming, proves every destination's first
+    /// `length` bytes equal the source's. Feeds the source prefix through
+    /// `hasher` (so the job's hashes continue as if the file had been read in
+    /// one go) and compares an xxh64 of each destination prefix with the
+    /// source prefix's. Reads with buffer 0 (source) and 1 (destinations).
+    static func prefixesMatch(
+        sourceFD: Int32, destinationFDs paths: [String], length: Int64, hasher: MultiHasher, buffers: [ChunkBuffer]
+    ) -> Bool {
+        func xxh64(fd: Int32, buffer: ChunkBuffer, alsoFeed: MultiHasher?) -> String? {
+            let digest = StreamingXXH64()
+            var offset: Int64 = 0
+            while offset < length {
+                guard (try? PosixIO.fill(buffer, from: fd, at: offset)) != nil, buffer.count > 0 else { return nil }
+                let usable = Int(min(Int64(buffer.count), length - offset))
+                let bytes = UnsafeRawBufferPointer(start: buffer.pointer, count: usable)
+                digest.update(bytes)
+                alsoFeed?.update(bytes)
+                offset += Int64(usable)
+            }
+            return digest.hexDigest
+        }
+
+        guard let sourceDigest = xxh64(fd: sourceFD, buffer: buffers[0], alsoFeed: hasher) else { return false }
+        for path in paths {
+            let fd = open(path, O_RDONLY)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            guard xxh64(fd: fd, buffer: buffers[1], alsoFeed: nil) == sourceDigest else { return false }
+        }
+        return true
     }
 
     private enum RereadResult {

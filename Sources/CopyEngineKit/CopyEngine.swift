@@ -794,7 +794,7 @@ public actor CopyEngine {
     /// itself, per the milestone's "final row write happens after cleanup" rule.
     private func requestStop(jobId: String, target: JobState) async {
         let dbPool = bundle.dbPool
-        enum Branch { case wasScheduled, wasRunning, alreadyStopping, terminal, missing }
+        enum Branch { case wasScheduled, wasRunning, alreadyStopping, wasPausedNowCancelled, terminal, missing }
 
         let branch: Branch = (try? await dbPool.write { db -> Branch in
             guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else { return .missing }
@@ -809,6 +809,13 @@ public actor CopyEngine {
                 return .wasRunning
             case .suspended:
                 return .alreadyStopping
+            case .paused where target == .cancelled:
+                // wah-copyd (M3): a paused job may hold resume partials, so
+                // cancelling it is meaningful: it ends the job and cleans up.
+                job.state = .cancelled
+                job.finishedAt = Date()
+                try job.update(db)
+                return .wasPausedNowCancelled
             case .paused, .cancelled, .failed, .completed:
                 return .terminal
             }
@@ -828,6 +835,11 @@ public actor CopyEngine {
             stopFlags[jobId] = flag
             flag.set()
             await waitUntilNoLongerActive(jobId: jobId)
+
+        case .wasPausedNowCancelled:
+            Self.discardPartials(jobId: jobId, dbPool: dbPool)
+            config.eventSink?(.jobState(jobId: jobId, state: .cancelled, errorSummary: nil))
+            notifyChange()
 
         case .terminal, .missing:
             break
@@ -992,23 +1004,19 @@ public actor CopyEngine {
                 try updatedJob.update(db)
             }
 
+            // wah-copyd (M3): partials with a resume checkpoint are kept; any
+            // other `.copying` file is a fragment with nothing to resume from.
+            let keep = (try? dbPool.read { db in
+                try Self.checkpointedPartialPaths(jobId: job.id, destinationRoots: destinations.map(\.rootPath), db: db)
+            }) ?? []
             for destination in destinations {
-                Self.deleteStrayCopyingFiles(under: URL(fileURLWithPath: destination.rootPath))
+                Self.deleteStrayCopyingFiles(under: URL(fileURLWithPath: destination.rootPath), keeping: keep)
             }
 
             recoveredIds.append(job.id)
         }
 
         return recoveredIds
-    }
-
-    private static func deleteStrayCopyingFiles(under root: URL) {
-        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
-            return
-        }
-        for case let url as URL in enumerator where url.pathExtension == "copying" {
-            try? FileManager.default.removeItem(at: url)
-        }
     }
 
     // MARK: - Test/UI helpers
@@ -1105,7 +1113,16 @@ public actor CopyEngine {
         // and which per-task routine drives them.
         let jobForRun: CopyJobRecord? = (try? await dbPool.read { db in try CopyJobRecord.fetchOne(db, key: jobId) }) ?? nil
         let jobMode = jobForRun?.mode ?? .offload
-        let hashAlgorithms = jobForRun.map { HashAlgoCSV.parse($0.hashAlgos) } ?? [.xxh64]
+        var hashAlgorithms = jobForRun.map { HashAlgoCSV.parse($0.hashAlgos) } ?? [.xxh64]
+        // wah-copyd (M3): offload/index jobs check the source against the
+        // card's own manifest, computing any algorithm it uses that the job
+        // didn't ask for (e.g. a camera that writes MD5).
+        let cardManifest: CardManifest? = (jobMode == .offload || jobMode == .index)
+            ? jobForRun.flatMap { CardManifest.load(sourceRoot: URL(fileURLWithPath: $0.sourcePath)) }
+            : nil
+        for algo in cardManifest?.algorithms ?? [] where !hashAlgorithms.contains(algo) {
+            hashAlgorithms.append(algo)
+        }
         let verifyMode = jobForRun?.verifyMode ?? .standard
         let maxRetries = max(1, jobForRun?.maxRetries ?? 1)
         let preserveAttributes = jobForRun?.preserveAttributes ?? .datesPerms
@@ -1154,7 +1171,7 @@ public actor CopyEngine {
                             Self.runTask(
                                 task, destinations: destinations, dbPool: dbPool, config: jobConfig,
                                 hashAlgorithms: hashAlgorithms, verifyMode: verifyMode,
-                                preserveAttributes: preserveAttributes, tracker: tracker
+                                preserveAttributes: preserveAttributes, cardManifest: cardManifest, tracker: tracker
                             )
                         }
                     }
@@ -1224,6 +1241,10 @@ public actor CopyEngine {
                 job.finishedAt = Date()
             }
             try job.update(db)
+        }
+
+        if stopTarget == .cancelled {
+            Self.discardPartials(jobId: jobId, dbPool: dbPool)
         }
 
         // V2-M5: `copyDestination.status` is only ever settled once the job has
@@ -1472,6 +1493,7 @@ public actor CopyEngine {
         hashAlgorithms: [HashAlgorithm],
         verifyMode: VerifyMode,
         preserveAttributes: AttributePreservation,
+        cardManifest: CardManifest?,
         tracker: ProgressTracker
     ) {
         // 1. DB write BEFORE acting.
@@ -1480,6 +1502,14 @@ public actor CopyEngine {
             t.state = .copying
             try t.update(db)
         }
+
+        // wah-copyd (M3): what the scan saw (checked before copying) and any
+        // resume checkpoint left by an earlier, interrupted attempt.
+        let (checkpoint, scannedModDate) = (try? dbPool.read { db -> (CopyTaskCheckpointRecord?, Date?) in
+            let checkpoint = try CopyTaskCheckpointRecord.fetchOne(db, key: task.id)
+            let file = try task.fileId.flatMap { try FileRecord.fetchOne(db, key: $0) }
+            return (checkpoint, file?.modDate)
+        }) ?? (nil, nil)
 
         let targets = destinations.map { CopyDestinationTarget(destinationId: $0.id, rootPath: $0.rootPath) }
         let outcome = CopyPipeline.copyAndVerify(
@@ -1490,8 +1520,16 @@ public actor CopyEngine {
             verifyMode: verifyMode,
             preserveAttributes: preserveAttributes,
             config: config,
+            expectedSource: ExpectedSource(size: task.sizeBytes, modDate: scannedModDate),
+            resume: checkpoint.map(Self.resumePoint(from:)),
+            onCheckpoint: { point in Self.saveCheckpoint(point, taskId: task.id, dbPool: dbPool) },
             onProgress: { tracker.addBytes($0) }
         )
+
+        // The checkpoint only outlives this call when the partials were kept.
+        if !(outcome.stopped && outcome.keptPartial) {
+            Self.deleteCheckpoint(taskId: task.id, dbPool: dbPool)
+        }
 
         if outcome.stopped {
             // Cooperative pause/cancel: the pipeline already deleted whatever partial
@@ -1528,11 +1566,13 @@ public actor CopyEngine {
                 guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
                 t.state = .failed
                 t.errorMessage = writeFailure
+                t.failureKind = outcome.failureKind?.rawValue
                 try t.update(db)
             }
             config.eventSink?(.fileFinished(FileFinishedEvent(
                 jobId: task.jobId, taskId: task.id, relativePath: task.relativePath, sizeBytes: task.sizeBytes,
-                attempt: task.attempt, success: false, sourceHashes: [:], destinations: [], errorMessage: writeFailure
+                attempt: task.attempt, success: false, sourceHashes: [:], destinations: [], errorMessage: writeFailure,
+                failureKind: outcome.failureKind?.rawValue, notes: outcome.notes
             )))
             return
         }
@@ -1549,9 +1589,13 @@ public actor CopyEngine {
         }
 
         let allVerified = outcome.destinationResults.allSatisfy { $0.verified }
+        // wah-copyd (M3) source verification, part 3: if the card carries its
+        // own ASC-MHL / MHL, the source must match it. Every copy can verify
+        // against what was read and still be wrong if the card itself is.
+        let manifestMismatch = cardManifest?.mismatch(path: task.relativePath, against: outcome.sourceHashes)
         // V2-M3: even if every destination verified, `.paranoid` mode's later
         // re-read of the source can still fail the task outright.
-        let success = allVerified && outcome.paranoidMismatch == nil
+        let success = allVerified && outcome.paranoidMismatch == nil && manifestMismatch == nil
 
         try? dbPool.write { db in
             for result in outcome.destinationResults {
@@ -1581,11 +1625,17 @@ public actor CopyEngine {
             } else if let paranoidMismatch = outcome.paranoidMismatch {
                 t.state = .failed
                 t.errorMessage = paranoidMismatch
+                t.failureKind = FileFailureKind.paranoidMismatch.rawValue
+            } else if let manifestMismatch, allVerified {
+                t.state = .failed
+                t.errorMessage = manifestMismatch
+                t.failureKind = FileFailureKind.sourceManifestMismatch.rawValue
             } else {
                 let failedResults = outcome.destinationResults.filter { !$0.verified }
                 let details = failedResults.map { "\($0.rootPath) (\($0.errorMessage ?? "hash mismatch"))" }
                 t.state = .failed
                 t.errorMessage = "verification failed at destination(s): \(details.joined(separator: ", "))"
+                t.failureKind = FileFailureKind.destination.rawValue
             }
             try t.update(db)
 
@@ -1654,7 +1704,10 @@ public actor CopyEngine {
                         verified: $0.verified, errorMessage: $0.errorMessage
                     )
                 },
-                errorMessage: success ? nil : (settled?.errorMessage ?? outcome.paranoidMismatch)
+                errorMessage: success ? nil : (settled?.errorMessage ?? outcome.paranoidMismatch),
+                failureKind: success ? nil : settled?.failureKind,
+                resumedFromOffset: outcome.resumedFromOffset,
+                notes: outcome.notes
             )))
         }
     }

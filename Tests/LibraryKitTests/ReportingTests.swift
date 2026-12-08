@@ -396,7 +396,7 @@ final class ReportingTests: XCTestCase {
         // Report generation (V2-M6) was entirely read-only over the schema
         // V2-M5 left behind — no migration of its own. V2-M7 (offload
         // presets) is the one that adds "v6", and wah-copyd's staging flag
-        // adds "v7" — both for unrelated reasons.
-        XCTAssertEqual(applied, ["v1", "v2", "v3", "v4", "v5", "v6", "v7"])
+        // adds "v7" and its resume checkpoints "v8" — all for unrelated reasons.
+        XCTAssertEqual(applied, ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"])
     }
 }

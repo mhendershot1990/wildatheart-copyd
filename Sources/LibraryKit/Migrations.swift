@@ -387,6 +387,25 @@ enum Migrations {
                 """)
         }
 
+        // wah-copyd (M3): byte-level resume.
+        // - `copyTaskCheckpoint`: one row per partially copied file.
+        // - `copyTask.failureKind`: machine-readable failure reason.
+        migrator.registerMigration("v8") { db in
+            try db.create(table: CopyTaskCheckpointRecord.databaseTableName) { t in
+                t.column("taskId", .text).primaryKey()
+                    .references(CopyTaskRecord.databaseTableName, onDelete: .cascade)
+                t.column("offset", .integer).notNull()
+                t.column("sourceSize", .integer).notNull()
+                t.column("sourceMtimeNanos", .integer).notNull()
+                t.column("sourceInode", .integer).notNull()
+                t.column("sourceDevice", .integer).notNull()
+                t.column("updatedAt", .datetime).notNull()
+            }
+            try db.alter(table: CopyTaskRecord.databaseTableName) { t in
+                t.add(column: "failureKind", .text)
+            }
+        }
+
         return migrator
     }
 }

@@ -12,6 +12,21 @@ What it does:
   Standard or paranoid verify (paranoid re-reads the source too).
 - Writes ASC-MHL v2 manifests and keeps a durable job queue.
 - Supports pause, resume, cancel and retry, and recovers after a crash.
+- **Resumes interrupted files from where they stopped** rather than from
+  byte 0. Every 256 MiB it flushes the partial files and records a
+  checkpoint. On resume it re-reads the source up to that point to rebuild
+  the hashes, and only continues if every destination's partial still
+  matches; otherwise it starts the file over.
+- **Verifies the source as well as the copies:**
+  - Before copying, the source must still have the size and modification
+    time the scan recorded.
+  - It must not change while it's being read.
+  - It must match the card's own ASC-MHL / MHL checksums, if the card has
+    them. Any algorithm the card's manifest uses is computed too.
+  - Unreadable sectors are retried with smaller reads, and if they still
+    fail the error is reported with its byte offset.
+- Keeps memory use bounded on very large jobs: on a 250k-file / 7 GB card,
+  peak memory is about 250 MB (see `scripts/stress`).
 - Suspends a job when one of its volumes is removed, and resumes it automatically
   when the volume comes back.
 - Writes a per-job transfer log (`wah-transfer-log/1`) that the wildatheart
@@ -101,7 +116,7 @@ that job.
 | `jobAccepted` | a job was created |
 | `jobState` | a job's state changed (`scheduled`, `running`, `paused`, `suspended`, `cancelled`, `completed`, `failed`). `completed` is sent only after MHL manifests are on disk. |
 | `progress` | at most 4 per second per job, plus one per finished file |
-| `fileFinished` | a file finished a copy and verify attempt. Includes source hashes and each destination's result. |
+| `fileFinished` | a file finished a copy and verify attempt. Includes source hashes and each destination's result. On failure it includes `failureKind`: `source_changed`, `source_read_error`, `source_manifest_mismatch`, `source_open_error`, `destination` or `paranoid_mismatch`. `resumedFromOffset` is set if the file continued from a checkpoint, and `notes` explains a rejected checkpoint. |
 | `jobCompleted` | a completed or failed job's transfer log is written (`transferLogPath`) |
 | `volumeRemoved` | a running job's volume unmounted; the job is suspended |
 | `autoResumed` | a suspended job's volumes are all back; the job was resumed |
@@ -127,7 +142,7 @@ NDJSON:
 
 1. A header: job, source, hash algorithms, verify mode, destinations, `externalRef`.
 2. One line per file:
-   `{"path", "size", "state", "attempt", "source": {algo: hash}, "destinations": {destId: {"state", "xxh64"}}, "error"?}`
+   `{"path", "size", "state", "attempt", "source": {algo: hash}, "destinations": {destId: {"state", "xxh64"}}, "error"?, "failureKind"?}`
 3. A footer: `{"summary": {"files", "done", "failed", "pending", "bytesDone"}}`
 
 It is written from a database cursor, so memory use doesn't depend on how many
