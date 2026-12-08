@@ -101,10 +101,10 @@ Requests are handled concurrently, so match responses to requests by `id`.
 | `hello` | none | protocol, version, home, spool, pid, supported hash algorithms |
 | `status` | none | queue order, active jobs, number of spool files waiting |
 | `scan` | `source`, `filter?` | summary: `fileCount`, `totalBytes`, `clipCount`, `vendor`, `reelName`, `isCameraCard`, `kinds`, `manifestPath`. The file list stays in the NDJSON manifest; it never goes over the pipe. |
-| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `externalRef?`, `metadata?`, `start?` (default true) | job detail, including destination ids |
+| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `externalRef?`, `metadata?`, `start?` (default true) | job detail, including destination ids |
 | `pause`, `resume`, `cancel` | `jobId` | job detail |
 | `retry` | `jobId` (a paused, suspended or failed job) | job detail. Only failed and unfinished files run again. |
-| `rerun` | `jobId`, `label?`, `externalRef?`, `start?` | new job with the original job's settings |
+| `rerun` | `jobId`, `label?`, `externalRef?`, `start?` | new job with the original job's settings, including its plan targets |
 | `verify` | `jobId` | new job that re-hashes every verified copy the earlier job made |
 | `mhlVerify` | `manifestPath`, `label?` | new job that checks a folder against its ASC-MHL history or an MHL v1 file |
 | `moveJob` | `jobId`, `direction` (`up`, `down`) | queue order |
@@ -160,6 +160,40 @@ NDJSON:
 
 It is written from a database cursor, so memory use doesn't depend on how many
 files the job has.
+
+### Copy plans
+
+The whole source is always **registered**: every file gets a library row.
+A plan then decides what is copied and where. The wildatheart server builds
+the plan per clip from its copy rules, and the launcher writes it to an NDJSON
+file and passes `planPath` to `startJob`:
+
+```jsonc
+{"path": "A001_C001.RDC/A001_C001_001.R3D", "action": "copy", "targetFolder": "Footage/D03/A/A001"}
+{"path": "SOUND/a.WAV", "action": "copy", "target": "Audio/Podcast/D03/SOUND/a.WAV"}   // same thing, as a full target
+{"path": "DCIM/1.JPG", "action": "skip"}
+```
+
+**`action`:**
+- `copy`: written to `<destination root>/<targetFolder>/<path>`, so the card's
+  folder structure stays intact under the target folder.
+- `skip`: registered only.
+- `in_place`: becomes a hash-only task, but only in an `index` job.
+
+**Other rules:**
+- A file missing from the plan is registered only, and is counted as
+  `unplannedFiles`.
+- Lines without `path` are ignored. A bad action or target folder (absolute,
+  `..`, empty segments) rejects the whole `startJob`.
+- The plan is loaded into the database and looked up one folder at a time, so
+  plan size doesn't affect memory.
+
+**What changes for a planned job:**
+- `startJob` returns
+  `plan: {entries, registeredFiles, taskFiles, notCopied, unplannedFiles, …}`.
+- Transfer-log lines carry `target`.
+- Each target folder gets its own ASC-MHL history (`<targetFolder>/ascmhl`),
+  with paths relative to that folder.
 
 ### Clip metadata (`wah-metadata/1`)
 

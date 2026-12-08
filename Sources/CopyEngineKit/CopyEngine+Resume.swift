@@ -42,7 +42,7 @@ extension CopyEngine {
     /// at every destination root — the partials crash recovery must keep.
     static func checkpointedPartialPaths(jobId: String, destinationRoots: [String], db: Database) throws -> Set<String> {
         let relativePaths = try String.fetchAll(db, sql: """
-            SELECT t.relativePath FROM copyTaskCheckpoint c
+            SELECT COALESCE(t.targetBase || '/' || t.relativePath, t.relativePath) FROM copyTaskCheckpoint c
             JOIN copyTask t ON t.id = c.taskId
             WHERE t.jobId = ?
             """, arguments: [jobId])

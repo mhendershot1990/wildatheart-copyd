@@ -91,7 +91,7 @@ public struct MetadataProbe: Sendable {
     private func collectItems(jobId: String) throws -> [Item] {
         try dbPool.read { db in
             let rows = try Row.fetchCursor(db, sql: """
-                SELECT t.relativePath, t.sourcePath, f.mediaKind, f.clipId,
+                SELECT t.relativePath, t.targetBase, t.sourcePath, f.mediaKind, f.clipId,
                        c.name AS clipName, c.clipType, c.frameCount, c.firstFrame, c.lastFrame,
                        (SELECT d.rootPath FROM copyTaskDestination ctd
                           JOIN copyDestination d ON d.id = ctd.destinationId
@@ -110,8 +110,9 @@ public struct MetadataProbe: Sendable {
                 guard let kindRaw: String = row["mediaKind"], let kind = MediaKind(rawValue: kindRaw),
                       [.video, .audio, .image].contains(kind) else { continue }
                 let relativePath: String = row["relativePath"]
+                let destinationPath = (row["targetBase"] as String?).map { $0 + "/" + relativePath } ?? relativePath
                 let root: String? = row["verifiedRoot"]
-                let url = root.map { URL(fileURLWithPath: $0).appendingPathComponent(relativePath) }
+                let url = root.map { URL(fileURLWithPath: $0).appendingPathComponent(destinationPath) }
                     ?? URL(fileURLWithPath: row["sourcePath"] as String)
                 let clipId: String? = row["clipId"]
                 let clipType = (row["clipType"] as String?).flatMap(ClipType.init(rawValue:))

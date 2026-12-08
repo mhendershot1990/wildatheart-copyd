@@ -20,6 +20,7 @@ public actor CopydServer {
     public nonisolated let bundle: LibraryBundle
     public nonisolated let engine: CopyEngine
     nonisolated let refs: JobRefStore
+    nonisolated let plans: PlanStore
     nonisolated let spool: EventSpool
     nonisolated let out: LineWriter
     nonisolated let refCache = RefCache()
@@ -66,6 +67,7 @@ public actor CopydServer {
         self.engine = engine
         self.out = out
         self.refs = try JobRefStore(dbPool: bundle.dbPool)
+        self.plans = try PlanStore(dbPool: bundle.dbPool)
         self.spool = EventSpool(directory: home.spool)
         self.onShutdown = onShutdown
     }

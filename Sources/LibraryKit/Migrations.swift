@@ -406,6 +406,14 @@ enum Migrations {
             }
         }
 
+        // wah-copyd (copy plans): per-task target folder under each
+        // destination root.
+        migrator.registerMigration("v9") { db in
+            try db.alter(table: CopyTaskRecord.databaseTableName) { t in
+                t.add(column: "targetBase", .text)
+            }
+        }
+
         return migrator
     }
 }

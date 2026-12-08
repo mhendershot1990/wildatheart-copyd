@@ -112,6 +112,10 @@ public actor CopyEngine {
     /// - `mode: .index` is expected to be called with an empty `destinations` array:
     ///   the same rows are created, just with zero destinations, so each task is a
     ///   hash-only read of the source with no writes.
+    /// - wah-copyd: with a `plan`, every file is still registered, but only
+    ///   planned files become tasks (`.copy` in offload jobs, `.inPlace` in
+    ///   index jobs), each written under its decision's `targetFolder`.
+    ///   `filesTotal`/`bytesTotal` then count tasks; the asset counts all files.
     public nonisolated func createJob(
         source: URL,
         destinations: [URL],
@@ -123,7 +127,8 @@ public actor CopyEngine {
         maxRetries: Int = 1,
         preserveAttributes: AttributePreservation = .datesPerms,
         filter: FileFilter? = nil,
-        ejectSourceWhenDone: Bool = false
+        ejectSourceWhenDone: Bool = false,
+        plan: CopyPlanSource? = nil
     ) throws -> String {
         // wah-copyd (M2): streamed, batched job creation. The old version
         // scanned the whole card into memory, then inserted every row in one
@@ -190,12 +195,14 @@ public actor CopyEngine {
 
         let context = InsertContext(
             assetId: assetId, jobId: jobId, sourceRootPath: source.path,
-            destinationIds: destinationRows.map(\.id)
+            destinationIds: destinationRows.map(\.id), mode: mode, plan: plan
         )
         var pendingDirectories: [[ScannedFile]] = []
         var pendingCount = 0
         var filesTotal = 0
         var bytesTotal: Int64 = 0
+        var taskFiles = 0
+        var taskBytes: Int64 = 0
 
         func flush() throws {
             guard !pendingDirectories.isEmpty else { return }
@@ -204,7 +211,11 @@ public actor CopyEngine {
             pendingCount = 0
             try autoreleasepool {
                 try dbPool.write { db in
-                    for files in batch { try Self.insertDirectory(files, context: context, db: db) }
+                    for files in batch {
+                        let added = try Self.insertDirectory(files, context: context, db: db)
+                        taskFiles += added.files
+                        taskBytes += added.bytes
+                    }
                 }
             }
         }
@@ -225,7 +236,7 @@ public actor CopyEngine {
                 )
                 try db.execute(
                     sql: "UPDATE copyJob SET bytesTotal = ?, filesTotal = ?, isStaging = 0 WHERE id = ?",
-                    arguments: [bytesTotal, filesTotal, jobId]
+                    arguments: [taskBytes, taskFiles, jobId]
                 )
             }
         } catch {
@@ -244,10 +255,28 @@ public actor CopyEngine {
         let jobId: String
         let sourceRootPath: String
         let destinationIds: [String]
+        let mode: JobMode
+        let plan: CopyPlanSource?
+
+        /// `nil` = no task for this file; otherwise its target folder (or `.some(nil)` for the root).
+        func taskTarget(_ decision: PlanDecision?) -> String?? {
+            guard plan != nil else { return .some(nil) }
+            guard let decision else { return nil }  // not in the plan → registered only
+            switch (decision.action, mode) {
+            case (.copy, .offload): return .some(decision.targetFolder)
+            case (.inPlace, .index): return .some(nil)
+            default: return nil
+            }
+        }
     }
 
     /// Inserts one directory's clips, files, tasks and task-destination rows.
-    private static func insertDirectory(_ files: [ScannedFile], context: InsertContext, db: Database) throws {
+    /// Returns how many tasks (and bytes) it created.
+    private static func insertDirectory(
+        _ files: [ScannedFile], context: InsertContext, db: Database
+    ) throws -> (files: Int, bytes: Int64) {
+        let decisions = try context.plan?.decisions(for: files.map(\.relativePath)) ?? [:]
+        var added = (files: 0, bytes: Int64(0))
         // V2-M1: clip rows go in BEFORE the file rows that reference them
         // (`file.clipId` is a foreign key). For image sequences, only the
         // middle frame is thumbnailed.
@@ -300,6 +329,7 @@ public actor CopyEngine {
                 )
             ).insert(db)
 
+            guard let target = context.taskTarget(decisions[scannedFile.relativePath]) else { continue }
             let taskId = UUID().uuidString
             try CopyTaskRecord(
                 id: taskId,
@@ -308,12 +338,16 @@ public actor CopyEngine {
                 sourcePath: root + "/" + scannedFile.relativePath,
                 relativePath: scannedFile.relativePath,
                 sizeBytes: scannedFile.sizeBytes,
-                state: .pending
+                state: .pending,
+                targetBase: target
             ).insert(db)
             for destinationId in context.destinationIds {
                 try CopyTaskDestinationRecord(taskId: taskId, destinationId: destinationId, state: .pending).insert(db)
             }
+            added.files += 1
+            added.bytes += scannedFile.sizeBytes
         }
+        return added
     }
 
     /// Job first (cascades its tasks/destinations, which reference the
@@ -1367,29 +1401,42 @@ public actor CopyEngine {
             // wah-copyd (M2): entries are streamed from a cursor, sorted by path,
             // straight into the generation file — no `[MHLEntry]` for the whole
             // destination, no giant `IN (...)` list of task ids.
+            //
+            // wah-copyd (copy plans): one ASC-MHL history per target folder the
+            // plan wrote into (`targetBase`), with paths relative to that folder —
+            // each folder holds an intact card structure and its own manifest.
             do {
-                _ = try MHLWriter.writeGeneration(
-                    destinationRoot: URL(fileURLWithPath: destination.rootPath),
-                    creatorInfo: creatorInfo
-                ) { emit in
-                    try dbPool.read { db in
-                        let cursor = try Row.fetchCursor(db, sql: """
-                            SELECT t.relativePath, t.sizeBytes, t.sourceXXH64, t.extraHashes
-                            FROM copyTaskDestination d
-                            JOIN copyTask t ON t.id = d.taskId
-                            WHERE d.destinationId = ? AND d.state = ?
-                            ORDER BY t.relativePath
-                            """, arguments: [destination.id, TaskDestinationState.verified.rawValue])
-                        while let row = try cursor.next() {
-                            // Per-row pool: JSON decoding and date formatting
-                            // autorelease Foundation objects.
-                            try autoreleasepool {
-                                var hashes = ExtraHashesJSON.decode(row["extraHashes"])
-                                hashes[.xxh64] = (row["sourceXXH64"] as String?) ?? ""
-                                try emit(MHLEntry(
-                                    relativePath: row["relativePath"], sizeBytes: row["sizeBytes"],
-                                    hashes: hashes, hashDate: now
-                                ))
+                let bases = try await dbPool.read { db in
+                    try String?.fetchAll(db, sql: """
+                        SELECT DISTINCT t.targetBase FROM copyTaskDestination d
+                        JOIN copyTask t ON t.id = d.taskId
+                        WHERE d.destinationId = ? AND d.state = ?
+                        ORDER BY t.targetBase
+                        """, arguments: [destination.id, TaskDestinationState.verified.rawValue])
+                }
+                for base in bases.isEmpty ? [nil] : bases {
+                    let manifestRoot = base.map { URL(fileURLWithPath: destination.rootPath).appendingPathComponent($0) }
+                        ?? URL(fileURLWithPath: destination.rootPath)
+                    _ = try MHLWriter.writeGeneration(destinationRoot: manifestRoot, creatorInfo: creatorInfo) { emit in
+                        try dbPool.read { db in
+                            let cursor = try Row.fetchCursor(db, sql: """
+                                SELECT t.relativePath, t.sizeBytes, t.sourceXXH64, t.extraHashes
+                                FROM copyTaskDestination d
+                                JOIN copyTask t ON t.id = d.taskId
+                                WHERE d.destinationId = ? AND d.state = ? AND t.targetBase IS ?
+                                ORDER BY t.relativePath
+                                """, arguments: [destination.id, TaskDestinationState.verified.rawValue, base])
+                            while let row = try cursor.next() {
+                                // Per-row pool: JSON decoding and date formatting
+                                // autorelease Foundation objects.
+                                try autoreleasepool {
+                                    var hashes = ExtraHashesJSON.decode(row["extraHashes"])
+                                    hashes[.xxh64] = (row["sourceXXH64"] as String?) ?? ""
+                                    try emit(MHLEntry(
+                                        relativePath: row["relativePath"], sizeBytes: row["sizeBytes"],
+                                        hashes: hashes, hashDate: now
+                                    ))
+                                }
                             }
                         }
                     }
@@ -1467,7 +1514,7 @@ public actor CopyEngine {
             for ctd in ctds {
                 guard let destination = try CopyDestinationRecord.fetchOne(db, key: ctd.destinationId) else { continue }
                 let absolutePath = URL(fileURLWithPath: destination.rootPath)
-                    .appendingPathComponent(task.relativePath).path
+                    .appendingPathComponent(task.destinationRelativePath).path
                 _ = try FileInstanceRecord
                     .filter(Column("fileId") == fileId)
                     .filter(Column("absolutePath") == absolutePath)
@@ -1514,7 +1561,7 @@ public actor CopyEngine {
         let targets = destinations.map { CopyDestinationTarget(destinationId: $0.id, rootPath: $0.rootPath) }
         let outcome = CopyPipeline.copyAndVerify(
             sourcePath: task.sourcePath,
-            relativePath: task.relativePath,
+            relativePath: task.destinationRelativePath,
             destinations: targets,
             hashAlgorithms: hashAlgorithms,
             verifyMode: verifyMode,

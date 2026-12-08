@@ -75,6 +75,16 @@ extension CopydServer {
         let preserveAttributes: AttributePreservation = try params.enumValue("preserveAttributes", default: .datesPerms)
         let filter = try Self.parseFilter(params.object("filter"))
         let eject = params.bool("ejectSourceWhenDone", default: false)
+
+        // Copy plan (optional): loaded into the plan table, looked up per
+        // directory during creation, then discarded.
+        let plans = self.plans
+        let loadedPlan = try params.optionalString("planPath").map { path in
+            try plans.load(from: URL(fileURLWithPath: path))
+        }
+        let planSource = loadedPlan.map { plans.source(planId: $0.planId) }
+        defer { if let loadedPlan { plans.discard(planId: loadedPlan.planId) } }
+
         // Scanning + inserting a big card takes a while: run it off this
         // actor so status/pause/cancel stay responsive meanwhile.
         let jobId = try await Task.detached(priority: .userInitiated) {
@@ -89,11 +99,15 @@ extension CopydServer {
             maxRetries: maxRetries,
             preserveAttributes: preserveAttributes,
             filter: filter,
-            ejectSourceWhenDone: eject
+            ejectSourceWhenDone: eject,
+            plan: planSource
             )
         }.value
         try saveRef(jobId: jobId, params: params)
-        let accepted = try await acceptedJSON(jobId: jobId)
+        var accepted = try await acceptedJSON(jobId: jobId)
+        if let loadedPlan, let planSource {
+            accepted["plan"] = try await planSummary(jobId: jobId, entries: loadedPlan.entries, unplanned: planSource.unplannedCount)
+        }
         announceAccepted(accepted, jobId: jobId)
         if params.bool("start", default: true) {
             try await engine.start(jobId: jobId)
@@ -133,6 +147,11 @@ extension CopydServer {
         let filter = original.filterJSON
             .flatMap { $0.data(using: .utf8) }
             .flatMap { try? JSONDecoder().decode(FileFilter.self, from: $0) }
+        let dbPool = bundle.dbPool
+        let planned = try await dbPool.read { db in
+            try OriginalJobPlan.wasPlanned(jobId: original.id, assetId: original.assetId, db: db)
+        }
+        let plan: CopyPlanSource? = planned ? OriginalJobPlan(dbPool: dbPool, jobId: original.id, mode: original.mode) : nil
         let engine = engine
         let label = params.optionalString("label") ?? original.label
         let jobId = try await Task.detached(priority: .userInitiated) {
@@ -147,7 +166,8 @@ extension CopydServer {
                 maxRetries: original.maxRetries,
                 preserveAttributes: original.preserveAttributes,
                 filter: filter,
-                ejectSourceWhenDone: original.ejectSourceWhenDone
+                ejectSourceWhenDone: original.ejectSourceWhenDone,
+                plan: plan
             )
         }.value
         try copyRef(from: original.id, to: jobId, params: params)
@@ -199,6 +219,27 @@ extension CopydServer {
 
     func job(_ params: Params) async throws -> JSONObject {
         try await jobDetail(jobId: try params.string("jobId"))
+    }
+
+    /// Counts for a planned job: tasks created vs files registered.
+    func planSummary(jobId: String, entries: Int, unplanned: Int) async throws -> JSONObject {
+        try await bundle.dbPool.read { db in
+            let row = try Row.fetchOne(db, sql: """
+                SELECT j.filesTotal, j.bytesTotal, a.fileCount, a.totalBytes
+                FROM copyJob j LEFT JOIN asset a ON a.id = j.assetId WHERE j.id = ?
+                """, arguments: [jobId])
+            let tasks: Int = row?[0] ?? 0
+            let registered: Int = row?[2] ?? 0
+            return [
+                "entries": entries,
+                "registeredFiles": registered,
+                "registeredBytes": (row?[3] as Int64?) ?? 0,
+                "taskFiles": tasks,
+                "taskBytes": (row?[1] as Int64?) ?? 0,
+                "notCopied": registered - tasks,
+                "unplannedFiles": unplanned,
+            ]
+        }
     }
 
     /// (Re)probes a settled job's media and returns the metadata file summary.

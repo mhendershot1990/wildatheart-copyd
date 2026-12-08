@@ -403,6 +403,15 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
     /// wah-copyd (`v8` migration): `FileFailureKind.rawValue` when the task
     /// failed for a classifiable reason (`source_changed`, …); `nil` otherwise.
     public var failureKind: String?
+    /// wah-copyd (`v9` migration, copy plans): folder under each destination
+    /// root this file is written into; the card-relative path is kept under
+    /// it. `nil` = the destination root itself (no plan).
+    public var targetBase: String?
+
+    /// Path under each destination root: `targetBase/relativePath`.
+    public var destinationRelativePath: String {
+        targetBase.map { $0 + "/" + relativePath } ?? relativePath
+    }
 
     public init(
         id: String,
@@ -416,7 +425,8 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
         attempt: Int = 0,
         errorMessage: String? = nil,
         extraHashes: String? = nil,
-        failureKind: String? = nil
+        failureKind: String? = nil,
+        targetBase: String? = nil
     ) {
         self.id = id
         self.jobId = jobId
@@ -430,6 +440,7 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
         self.errorMessage = errorMessage
         self.extraHashes = extraHashes
         self.failureKind = failureKind
+        self.targetBase = targetBase
     }
 }
 
