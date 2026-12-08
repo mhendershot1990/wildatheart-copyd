@@ -120,7 +120,9 @@ final class CopydServerTests: XCTestCase {
         }
         XCTAssertEqual((lines.last?["summary"] as? JSONObject)?["done"] as? Int, 4)
 
-        XCTAssertEqual(try spoolTypes(), ["job.accepted", "job.state", "job.completed"])
+        // The metadata probe runs after the transfer log; its file is spooled last.
+        try await collector.waitFor { $0["event"] as? String == "metadataReady" }
+        XCTAssertEqual(try spoolTypes(), ["job.accepted", "job.state", "job.completed", "metadata.ready"])
 
         let detail = try await server.request(collector, id: "2", cmd: "job", params: ["jobId": jobId])
         XCTAssertEqual(detail.result["filesDone"] as? Int, 4)

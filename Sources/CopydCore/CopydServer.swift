@@ -23,6 +23,8 @@ public actor CopydServer {
     nonisolated let spool: EventSpool
     nonisolated let out: LineWriter
     nonisolated let refCache = RefCache()
+    /// The bundled LGPL ffprobe, or `nil` (metadata then comes from headers only).
+    public nonisolated let ffprobe: FFprobe?
     private let onShutdown: @Sendable () -> Void
     private var shuttingDown = false
     var volumeWatcher: VolumeWatcher?
@@ -31,6 +33,7 @@ public actor CopydServer {
         home: CopydHome,
         out: LineWriter,
         config: CopyEngineConfig = CopyEngineConfig(),
+        ffprobe: FFprobe? = FFprobe.locate(),
         onShutdown: @escaping @Sendable () -> Void = {}
     ) throws -> CopydServer {
         try home.createDirectories()
@@ -47,7 +50,7 @@ public actor CopydServer {
         }
         let server = try CopydServer(
             home: home, bundle: bundle, engine: CopyEngine(bundle: bundle, config: engineConfig),
-            out: out, onShutdown: onShutdown
+            out: out, ffprobe: ffprobe, onShutdown: onShutdown
         )
         router.set { [weak server] event in server?.handleEngineEvent(event) }
         return server
@@ -55,8 +58,9 @@ public actor CopydServer {
 
     private init(
         home: CopydHome, bundle: LibraryBundle, engine: CopyEngine, out: LineWriter,
-        onShutdown: @escaping @Sendable () -> Void
+        ffprobe: FFprobe?, onShutdown: @escaping @Sendable () -> Void
     ) throws {
+        self.ffprobe = ffprobe
         self.home = home
         self.bundle = bundle
         self.engine = engine
@@ -98,6 +102,7 @@ public actor CopydServer {
             "recoveredJobIds": recovered,
             "requeuedJobIds": requeued,
             "purgedStagingJobIds": purged,
+            "ffprobe": ffprobe?.executable.path ?? NSNull(),
         ]
         out.send(ready)
         return ready
@@ -175,6 +180,7 @@ public actor CopydServer {
         case "jobs": return try await jobs(params)
         case "job": return try await job(params)
         case "transferLog": return try await transferLog(params)
+        case "probe": return try await probe(params)
         case "shutdown":
             Task { await self.shutdown(reason: "requested") }
             return ["shuttingDown": true]

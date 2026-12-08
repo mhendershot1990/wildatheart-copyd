@@ -14,6 +14,7 @@ extension CopydServer {
             "spool": home.spool.path,
             "pid": Int(ProcessInfo.processInfo.processIdentifier),
             "hashAlgorithms": HashAlgorithm.allCases.map(\.rawValue),
+            "ffprobe": ffprobe?.executable.path ?? NSNull(),
         ]
     }
 
@@ -198,6 +199,13 @@ extension CopydServer {
 
     func job(_ params: Params) async throws -> JSONObject {
         try await jobDetail(jobId: try params.string("jobId"))
+    }
+
+    /// (Re)probes a settled job's media and returns the metadata file summary.
+    func probe(_ params: Params) async throws -> JSONObject {
+        let jobId = try params.string("jobId")
+        try await requireJob(jobId)
+        return try await probeJob(jobId: jobId).json
     }
 
     /// (Re)writes the job's transfer log and returns its path.

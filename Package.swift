@@ -32,7 +32,8 @@ let package = Package(
         .testTarget(
             name: "CopydCoreTests",
             dependencies: ["CopydCore", "CopyEngineKit", "LibraryKit", "WahCopyd",
-                           .product(name: "GRDB", package: "GRDB.swift")]
+                           .product(name: "GRDB", package: "GRDB.swift")],
+            resources: [.copy("Fixtures")]
         ),
     ],
     swiftLanguageModes: [.v5]   // keep Sendable strictness as warnings, not errors — do not fight Swift 6 strict concurrency in v1

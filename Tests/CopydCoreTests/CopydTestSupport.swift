@@ -8,7 +8,9 @@ final class LineCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [JSONObject] = []
 
-    lazy var writer = LineWriter { [unowned self] line in
+    // Strong capture on purpose: work the server started (e.g. the metadata
+    // probe after a job) may still write after the test body has returned.
+    lazy var writer = LineWriter { line in
         let object = (try? JSONLine.decode(line)) ?? ["unparseable": line]
         self.lock.lock()
         self.lines.append(object)

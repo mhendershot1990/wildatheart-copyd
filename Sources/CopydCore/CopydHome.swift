@@ -8,6 +8,7 @@ import Foundation
 ///   copyd.offloadlib/        LibraryBundle (GRDB SQLite, WAL) — queue, tasks, hashes
 ///   transfer-logs/<job>.ndjson   wah-transfer-log/1, written when a job settles
 ///   manifests/<scan>.ndjson      card manifests produced by `scan`
+///   metadata/<job>.ndjson        wah-metadata/1 clip metadata, written after a job settles
 /// <spool>/                   server-bound events (default: ../transfer-spool)
 /// ```
 public struct CopydHome: Sendable {
@@ -27,13 +28,18 @@ public struct CopydHome: Sendable {
     public var libraryURL: URL { root.appendingPathComponent("copyd.offloadlib", isDirectory: true) }
     public var transferLogs: URL { root.appendingPathComponent("transfer-logs", isDirectory: true) }
     public var manifests: URL { root.appendingPathComponent("manifests", isDirectory: true) }
+    public var metadata: URL { root.appendingPathComponent("metadata", isDirectory: true) }
+
+    public func metadataURL(jobId: String) -> URL {
+        metadata.appendingPathComponent("\(jobId).ndjson")
+    }
 
     public func transferLogURL(jobId: String) -> URL {
         transferLogs.appendingPathComponent("\(jobId).ndjson")
     }
 
     public func createDirectories() throws {
-        for dir in [root, transferLogs, manifests, spool] {
+        for dir in [root, transferLogs, manifests, metadata, spool] {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
     }

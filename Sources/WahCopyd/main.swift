@@ -4,7 +4,7 @@ import Foundation
 
 // wah-copyd — headless transfer helper for the Wild at Heart launcher.
 //
-// Usage: wah-copyd [--home <dir>] [--spool <dir>] [--no-volume-watch]
+// Usage: wah-copyd [--home <dir>] [--spool <dir>] [--ffprobe <path>] [--no-volume-watch]
 //
 // Speaks newline-delimited JSON (`wah-copyd/1`) on stdin/stdout; see
 // CopydServer. Diagnostics go to stderr. Exits after pausing running jobs
@@ -32,7 +32,9 @@ let out = LineWriter.fileHandle(FileHandle.standardOutput)
 
 let server: CopydServer
 do {
-    server = try CopydServer.open(home: home, out: out, onShutdown: { exit(0) })
+    server = try CopydServer.open(
+        home: home, out: out, ffprobe: FFprobe.locate(explicit: argument("--ffprobe")), onShutdown: { exit(0) }
+    )
 } catch {
     out.send(["event": "fatal", "message": "cannot open state at \(home.root.path): \(error)"])
     exit(1)

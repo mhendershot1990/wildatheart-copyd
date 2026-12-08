@@ -81,6 +81,35 @@ extension CopydServer {
         line["event"] = "jobCompleted"
         out.send(line)
         spoolEvent(type: "job.completed", payload: completed)
+
+        // Clip metadata: probe what was copied (offload/index jobs only).
+        if let mode = completed["mode"] as? String, mode == "offload" || mode == "index",
+           (completed["filesDone"] as? Int ?? 0) > 0 {
+            do {
+                _ = try await probeJob(jobId: jobId)
+            } catch {
+                out.send(["event": "internalError", "message": "metadata probe failed for \(jobId): \(error)"])
+            }
+        }
+    }
+
+    /// Runs the metadata probe for a job, then announces the file
+    /// (`metadataReady` on stdout, `metadata.ready` in the spool).
+    @discardableResult
+    func probeJob(jobId: String) async throws -> MetadataProbe.Summary {
+        let probe = MetadataProbe(dbPool: bundle.dbPool, ffprobe: ffprobe)
+        let summary = try await probe.run(
+            jobId: jobId, to: home.metadataURL(jobId: jobId), extraHeader: refFields(jobId: jobId)
+        )
+        var payload = refFields(jobId: jobId)
+        payload["jobId"] = jobId
+        payload["metadataSchema"] = CopydVersion.metadataSchema
+        for (key, value) in summary.json { payload[key] = value }
+        var line = payload
+        line["event"] = "metadataReady"
+        out.send(line)
+        spoolEvent(type: "metadata.ready", payload: payload)
+        return summary
     }
 
     /// Spool write failures are surfaced on stdout: the launcher can't

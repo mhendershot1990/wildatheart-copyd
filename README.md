@@ -27,6 +27,15 @@ What it does:
     fail the error is reported with its byte offset.
 - Keeps memory use bounded on very large jobs: on a 250k-file / 7 GB card,
   peak memory is about 250 MB (see `scripts/stress`).
+- **Reads clip metadata** after each offload or index job (see "Clip
+  metadata" below):
+  - identifies each file's format from its first bytes rather than its
+    extension
+  - uses the bundled LGPL ffprobe for codec, resolution, frame rate,
+    duration, timecode and audio
+  - for RED and BRAW, reads basic metadata from the files the camera writes
+    alongside the clip (`.RMD`, `.sidecar`) and from RED's clip-naming
+    convention
 - Suspends a job when one of its volumes is removed, and resumes it automatically
   when the volume comes back.
 - Writes a per-job transfer log (`wah-transfer-log/1`) that the wildatheart
@@ -51,7 +60,7 @@ swift build -c release --product wah-copyd   # what the launcher bundles
 ```
 
 ```
-wah-copyd [--home <dir>] [--spool <dir>] [--no-volume-watch] [--version]
+wah-copyd [--home <dir>] [--spool <dir>] [--ffprobe <path>] [--no-volume-watch] [--version]
 ```
 
 | Path | Default |
@@ -102,6 +111,7 @@ Requests are handled concurrently, so match responses to requests by `id`.
 | `jobs` | `limit?` | recent jobs |
 | `job` | `jobId` | job detail |
 | `transferLog` | `jobId` | rewrites the transfer log and returns `transferLogPath` |
+| `probe` | `jobId` | re-probes a finished job's media and returns `metadataPath` plus counts by status |
 | `shutdown` | none | pauses jobs, then exits |
 
 `externalRef` is the client's id for the job (for wildatheart, the server's
@@ -118,6 +128,8 @@ that job.
 | `progress` | at most 4 per second per job, plus one per finished file |
 | `fileFinished` | a file finished a copy and verify attempt. Includes source hashes and each destination's result. On failure it includes `failureKind`: `source_changed`, `source_read_error`, `source_manifest_mismatch`, `source_open_error`, `destination` or `paranoid_mismatch`. `resumedFromOffset` is set if the file continued from a checkpoint, and `notes` explains a rejected checkpoint. |
 | `jobCompleted` | a completed or failed job's transfer log is written (`transferLogPath`) |
+| `metadataReady` | clip metadata for a finished offload/index job is written (`metadataPath`, `counts`) |
+| `memoryPressure` | the buffer budget shrank or recovered (`level`: `normal`, `warning`, `critical`) |
 | `volumeRemoved` | a running job's volume unmounted; the job is suspended |
 | `autoResumed` | a suspended job's volumes are all back; the job was resumed |
 | `shutdown`, `fatal`, `internalError` | lifecycle and diagnostics |
@@ -132,6 +144,7 @@ folder itself, as `<epoch-ms>-<spool_id>.json`, so they survive a launcher crash
 - `job.completed` (with `transferLogPath`)
 - `file.failed`
 - `volume.removed`
+- `metadata.ready` (with `metadataPath`)
 
 The launcher's spool sender POSTs them to `/hooks/transfer/events` in order and
 deletes each file after a 2xx response.
@@ -147,6 +160,62 @@ NDJSON:
 
 It is written from a database cursor, so memory use doesn't depend on how many
 files the job has.
+
+### Clip metadata (`wah-metadata/1`)
+
+Written to `<home>/metadata/<jobId>.ndjson` after every offload or index
+job. The launcher uploads it to the server's
+`POST /offloads/{uuid}/clip-metadata`.
+
+**What gets probed** (on the first verified destination, so the card can
+already be ejected):
+- every video and audio file
+- a RED clip once: its first `.R3D` segment, recorded with the segment count
+- an image sequence once: its first frame, recorded with the frame range
+- standalone stills, but only their image header (no ffprobe run per photo)
+
+At most 2 ffprobe processes run at a time, each with a 30 s timeout.
+
+**File layout:** a header line, one line per record, and a summary line.
+
+```jsonc
+{"path": "A001_C002.RDC/A001_C002_001.R3D", "clip": "A001_C002", "format": "r3d",
+ "status": "extracted|partial|unsupported|failed", "source": "wah_probe|header|image_header",
+ "fields": {"codec", "codecTag", "profile", "width", "height", "fps": "24000/1001", "durationSeconds",
+            "durationFrames", "startTimecode", "audioCodec", "audioChannels", "audioSampleRate",
+            "cameraModel", "cameraSerial", "reelName"},
+ "segments"?: 3, "sequence"?: {"frames", "firstFrame", "lastFrame"}, "sidecar"?: {...}, "error"?: "..."}
+```
+
+**`format`** comes from the file's own bytes:
+
+| Kind | Formats |
+|---|---|
+| Video and RAW | `r3d`, `braw`, `crm`, `quicktime`, `mp4`, `mxf`, `arriraw` |
+| Audio | `wav`, `aiff`, `mp3`, `flac` |
+| Stills and frames | `dng`, `tiff`, `exr`, `dpx`, `jpeg`, `png`, `heic` |
+| Not recognised | `unknown` |
+
+**`status`:**
+- `extracted`: measured technical metadata (from ffprobe or an image header)
+- `partial`: only fields from sidecars or the clip name
+- `unsupported`: a RAW or unknown format that nothing could read
+- `failed`: a normal format that didn't probe
+
+The current R3D binary header isn't publicly documented, so it isn't parsed.
+ffprobe reads original RED ONE (`RED1`) files, and newer RED files get the reel
+from the clip name and any fields found in the `.RMD`. Full RAW metadata will
+come from the vendor SDKs.
+
+**ffprobe** is built by `scripts/ffprobe/build-ffprobe.sh` (see its README).
+The helper looks for it in this order:
+1. `--ffprobe`
+2. next to the `wah-copyd` executable (how the launcher bundles it)
+3. `.build/ffprobe/ffprobe` (development)
+4. `PATH`
+
+Without it, video and audio records are `failed` with
+`error: "ffprobe not available"`.
 
 > The sections below describe the engine and library format inherited from the
 > Offload app. Where they mention UI, they refer to the archived GUI.
