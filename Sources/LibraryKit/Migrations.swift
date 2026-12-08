@@ -369,6 +369,24 @@ enum Migrations {
             }
         }
 
+        // wah-copyd (M2):
+        // - `copyJob.isStaging`: a job whose rows are still being inserted in
+        //   batches. The queue, crash recovery and listings ignore staging
+        //   jobs; `CopyEngine` deletes any left behind by a crash at startup.
+        // - Indexes for the per-destination/per-state queries a 250k-file job
+        //   runs (the composite primary key `(taskId, destinationId)` can't
+        //   serve a lookup by `destinationId` alone; `copyTask(jobId, state)`
+        //   is already covered by v1's `idx_task_job_state`).
+        migrator.registerMigration("v7") { db in
+            try db.alter(table: CopyJobRecord.databaseTableName) { t in
+                t.add(column: "isStaging", .boolean).notNull().defaults(to: false)
+            }
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS copyTaskDestination_destination_state
+                    ON copyTaskDestination(destinationId, state);
+                """)
+        }
+
         return migrator
     }
 }

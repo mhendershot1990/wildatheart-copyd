@@ -98,6 +98,27 @@ public enum MHLWriter {
         entries: [MHLEntry],
         creatorInfo: MHLCreatorInfo
     ) throws -> URL {
+        let sorted = entries.sorted { $0.relativePath < $1.relativePath }
+        return try writeGeneration(destinationRoot: destinationRoot, creatorInfo: creatorInfo) { emit in
+            for entry in sorted { try emit(entry) }
+        }
+    }
+
+    /// wah-copyd (M2): streaming form. `produceEntries` is called once with
+    /// an `emit` closure and should emit every entry (in the order they
+    /// should appear — callers stream them sorted by path from a database
+    /// cursor). Each entry is written straight to disk, so memory no longer
+    /// grows with the entry count: the old version built a full
+    /// `XMLDocument` DOM of every entry (and re-parsed every earlier
+    /// generation as a DOM) before writing anything.
+    ///
+    /// The file is written to a temp name and renamed into place, then
+    /// recorded in the chain file.
+    public static func writeGeneration(
+        destinationRoot: URL,
+        creatorInfo: MHLCreatorInfo,
+        produceEntries: (_ emit: (MHLEntry) throws -> Void) throws -> Void
+    ) throws -> URL {
         let fm = FileManager.default
         let ascmhlDir = destinationRoot.appendingPathComponent("ascmhl", isDirectory: true)
         try fm.createDirectory(at: ascmhlDir, withIntermediateDirectories: true)
@@ -113,107 +134,91 @@ public enum MHLWriter {
 
         let generationFileName = String(format: "%04d_%@_%@.mhl", sequenceNumber, destFolderName, timestamp)
         let generationURL = ascmhlDir.appendingPathComponent(generationFileName)
+        let tempURL = ascmhlDir.appendingPathComponent(".\(generationFileName).tmp")
 
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.timeZone = .current
         isoFormatter.formatOptions = [.withInternetDateTime]
 
-        // Simplest correct approach for "was this path already recorded in an
-        // earlier generation" (per the milestone's action="original" vs
-        // "verified" rule): re-parse every existing `*.mhl` generation file
-        // in this folder and collect every `<path>` it lists. O(existing
-        // generations x their entries) on every write — no cache of
-        // previously-seen paths is kept across calls — which is fine at the
-        // generation counts a single destination root accumulates, but would
-        // not scale to a folder with hundreds of prior generations.
+        // "Was this path already recorded in an earlier generation in this
+        // folder" (action="original" vs "verified"): collected with a
+        // streaming parser — a set of path strings, not a DOM per generation.
         let previouslySeenPaths = previouslySeenRelativePaths(in: ascmhlDir)
 
-        let xmlData = buildGenerationXML(
-            entries: entries,
-            creatorInfo: creatorInfo,
-            dateFormatter: isoFormatter,
-            previouslySeenPaths: previouslySeenPaths
-        )
-        try xmlData.write(to: generationURL, options: .atomic)
+        FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: tempURL)
+        var xml = XMLStreamWriter(handle: handle)
+        do {
+            try writeHeader(&xml, creatorInfo: creatorInfo, dateFormatter: isoFormatter)
+            try produceEntries { entry in
+                try writeEntry(&xml, entry: entry, dateFormatter: isoFormatter, previouslySeenPaths: previouslySeenPaths)
+            }
+            try xml.line(1, "</hashes>")
+            try xml.line(0, "</hashlist>")
+            try xml.flush()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+        try? fm.removeItem(at: generationURL)
+        try fm.moveItem(at: tempURL, to: generationURL)
 
         try appendChainEntry(generationURL: generationURL, generationFileName: generationFileName, in: ascmhlDir)
 
         return generationURL
     }
 
-    // MARK: - Generation XML
+    // MARK: - Generation XML (streamed)
 
-    private static func buildGenerationXML(
-        entries: [MHLEntry],
+    private static func writeHeader(
+        _ xml: inout XMLStreamWriter,
         creatorInfo: MHLCreatorInfo,
-        dateFormatter: ISO8601DateFormatter,
-        previouslySeenPaths: Set<String>
-    ) -> Data {
-        let root = XMLElement(name: "hashlist")
-        root.addAttribute(XMLNode.attribute(withName: "version", stringValue: "2.0") as! XMLNode)
-        root.addAttribute(XMLNode.attribute(withName: "xmlns", stringValue: ascmhlNamespace) as! XMLNode)
-
-        let creatorInfoElement = XMLElement(name: "creatorinfo")
-        creatorInfoElement.addChild(
-            XMLElement(name: "creationdate", stringValue: dateFormatter.string(from: creatorInfo.creationDate))
-        )
-        creatorInfoElement.addChild(XMLElement(name: "hostname", stringValue: creatorInfo.hostname))
+        dateFormatter: ISO8601DateFormatter
+    ) throws {
+        try xml.line(0, #"<?xml version="1.0" encoding="UTF-8"?>"#)
+        try xml.line(0, #"<hashlist version="2.0" xmlns="\#(ascmhlNamespace)">"#)
+        try xml.line(1, "<creatorinfo>")
+        try xml.element(2, "creationdate", text: dateFormatter.string(from: creatorInfo.creationDate))
+        try xml.element(2, "hostname", text: creatorInfo.hostname)
         if let operatorName = creatorInfo.operatorName, !operatorName.isEmpty {
-            creatorInfoElement.addChild(XMLElement(name: "username", stringValue: operatorName))
+            try xml.element(2, "username", text: operatorName)
         }
-        let toolElement = XMLElement(name: "tool", stringValue: creatorInfo.toolName)
-        toolElement.addAttribute(XMLNode.attribute(withName: "version", stringValue: creatorInfo.toolVersion) as! XMLNode)
-        creatorInfoElement.addChild(toolElement)
-        root.addChild(creatorInfoElement)
-
-        let hashesElement = XMLElement(name: "hashes")
-        for entry in entries.sorted(by: { $0.relativePath < $1.relativePath }) {
-            let hashElement = XMLElement(name: "hash")
-
-            let pathElement = XMLElement(name: "path", stringValue: entry.relativePath)
-            pathElement.addAttribute(XMLNode.attribute(withName: "size", stringValue: String(entry.sizeBytes)) as! XMLNode)
-            hashElement.addChild(pathElement)
-
-            // A path already present in an earlier generation in this folder
-            // is being re-verified, not recorded for the first time.
-            let action = previouslySeenPaths.contains(entry.relativePath) ? "verified" : "original"
-            let hashDateString = dateFormatter.string(from: entry.hashDate)
-
-            for algo in HashAlgorithm.mhlWriteOrder {
-                guard let value = entry.hashes[algo] else { continue }
-                let algoElement = XMLElement(name: algo.mhlElementName, stringValue: value)
-                algoElement.addAttribute(XMLNode.attribute(withName: "action", stringValue: action) as! XMLNode)
-                algoElement.addAttribute(XMLNode.attribute(withName: "hashdate", stringValue: hashDateString) as! XMLNode)
-                hashElement.addChild(algoElement)
-            }
-
-            hashesElement.addChild(hashElement)
-        }
-        root.addChild(hashesElement)
-
-        let document = XMLDocument(rootElement: root)
-        document.version = "1.0"
-        document.characterEncoding = "UTF-8"
-        return document.xmlData(options: .nodePrettyPrint)
+        try xml.element(2, "tool", attributes: [("version", creatorInfo.toolVersion)], text: creatorInfo.toolName)
+        try xml.line(1, "</creatorinfo>")
+        try xml.line(1, "<hashes>")
     }
 
-    /// Every relative path recorded by any existing generation file already
-    /// in `ascmhlDir` (the chain file itself has no `<path>` elements of this
-    /// shape, so it's naturally excluded by only reading `*.mhl` files).
+    private static func writeEntry(
+        _ xml: inout XMLStreamWriter,
+        entry: MHLEntry,
+        dateFormatter: ISO8601DateFormatter,
+        previouslySeenPaths: Set<String>
+    ) throws {
+        // A path already present in an earlier generation in this folder
+        // is being re-verified, not recorded for the first time.
+        let action = previouslySeenPaths.contains(entry.relativePath) ? "verified" : "original"
+        let hashDateString = dateFormatter.string(from: entry.hashDate)
+        try xml.line(2, "<hash>")
+        try xml.element(3, "path", attributes: [("size", String(entry.sizeBytes))], text: entry.relativePath)
+        for algo in HashAlgorithm.mhlWriteOrder {
+            guard let value = entry.hashes[algo] else { continue }
+            try xml.element(
+                3, algo.mhlElementName, attributes: [("action", action), ("hashdate", hashDateString)], text: value
+            )
+        }
+        try xml.line(2, "</hash>")
+    }
+
     private static func previouslySeenRelativePaths(in ascmhlDir: URL) -> Set<String> {
         guard let contents = try? FileManager.default.contentsOfDirectory(at: ascmhlDir, includingPropertiesForKeys: nil) else {
             return []
         }
         var seen: Set<String> = []
         for url in contents where url.pathExtension == "mhl" {
-            guard let data = try? Data(contentsOf: url),
-                  let document = try? XMLDocument(data: data, options: []),
-                  let root = document.rootElement() else { continue }
-            let hashElements = root.elements(forName: "hashes").first?.elements(forName: "hash") ?? []
-            for hashElement in hashElements {
-                if let path = hashElement.elements(forName: "path").first?.stringValue {
-                    seen.insert(path)
-                }
+            autoreleasepool {
+                MHLPathCollector.collect(from: url, into: &seen)
             }
         }
         return seen
@@ -358,5 +363,90 @@ public enum MHLWriter {
         let hasher = StreamingC4()
         hasher.update(data)
         return hasher.finalizeC4()
+    }
+}
+
+/// Minimal streaming XML writer for MHL generation files: indented lines,
+/// escaped text/attributes, buffered ~256 KiB writes.
+struct XMLStreamWriter {
+    let handle: FileHandle
+    private var pending = Data()
+
+    init(handle: FileHandle) {
+        self.handle = handle
+    }
+
+    mutating func line(_ depth: Int, _ text: String) throws {
+        pending.append(contentsOf: Array(String(repeating: "  ", count: depth).utf8))
+        pending.append(contentsOf: Array(text.utf8))
+        pending.append(0x0A)
+        if pending.count >= 256 * 1024 { try flush() }
+    }
+
+    mutating func element(_ depth: Int, _ name: String, attributes: [(String, String)] = [], text: String) throws {
+        var open = "<" + name
+        for (key, value) in attributes {
+            open += " \(key)=\"\(Self.escape(value, quotes: true))\""
+        }
+        try line(depth, open + ">" + Self.escape(text, quotes: false) + "</" + name + ">")
+    }
+
+    mutating func flush() throws {
+        guard !pending.isEmpty else { return }
+        try handle.write(contentsOf: pending)
+        pending.removeAll(keepingCapacity: true)
+    }
+
+    static func escape(_ text: String, quotes: Bool) -> String {
+        guard text.contains(where: { $0 == "&" || $0 == "<" || $0 == ">" || $0 == "\"" || $0 == "'" }) else { return text }
+        var out = ""
+        out.reserveCapacity(text.count + 16)
+        for character in text {
+            switch character {
+            case "&": out += "&amp;"
+            case "<": out += "&lt;"
+            case ">": out += "&gt;"
+            case "\"" where quotes: out += "&quot;"
+            case "'" where quotes: out += "&apos;"
+            default: out.append(character)
+            }
+        }
+        return out
+    }
+}
+
+/// SAX collector for every `<hashes><hash><path>` value in an MHL file.
+final class MHLPathCollector: NSObject, XMLParserDelegate {
+    private var inPath = false
+    private var current = ""
+    private var paths: [String] = []
+
+    static func collect(from url: URL, into set: inout Set<String>) {
+        guard let parser = XMLParser(contentsOf: url) else { return }
+        let collector = MHLPathCollector()
+        parser.delegate = collector
+        parser.parse()
+        set.formUnion(collector.paths)
+    }
+
+    func parser(
+        _ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+        qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]
+    ) {
+        if elementName == "path" {
+            inPath = true
+            current = ""
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if inPath { current += string }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        if elementName == "path", inPath {
+            paths.append(current)
+            inPath = false
+        }
     }
 }

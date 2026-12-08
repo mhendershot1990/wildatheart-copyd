@@ -974,10 +974,15 @@ final class LibraryKitTests: XCTestCase {
                 id: assetId, folderId: rootFolderId, name: "Card1", kind: .folder,
                 originPath: "/Volumes/Card1", registeredAt: Date(), registrationMode: .indexed
             ).insert(db)
-            try CopyJobRecord(
-                id: jobId, createdAt: Date(), label: "Pre-v6 job", state: .completed,
-                mode: .offload, sourcePath: "/Volumes/Card1", assetId: assetId
-            ).insert(db)
+            // Raw SQL, not `CopyJobRecord.insert`: the record always mirrors
+            // the LATEST schema (e.g. v7's `isStaging`), which a v5 table lacks.
+            try db.execute(
+                sql: """
+                    INSERT INTO copyJob (id, createdAt, label, state, mode, sourcePath, assetId)
+                    VALUES (?, ?, 'Pre-v6 job', 'completed', 'offload', '/Volumes/Card1', ?)
+                    """,
+                arguments: [jobId, Date(), assetId]
+            )
         }
 
         // Sanity: still really on "v5" — the `preset` table doesn't exist yet.

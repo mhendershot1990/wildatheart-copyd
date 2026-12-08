@@ -46,15 +46,9 @@ public enum CardScan {
             throw CopydError.notFound("source folder \(root.path)")
         }
 
-        let files = try FileScanner.scan(root: root, filter: filter)
-        let clips = ClipDetector.detect(files: files)
+        // Streamed: one directory at a time (clip detection is per
+        // directory, exactly like job creation), straight into the manifest.
         let card = CardDetector.detect(root: root)
-
-        var clipByPath: [String: String] = [:]
-        for clip in clips {
-            for member in clip.memberRelativePaths { clipByPath[member] = clip.name }
-        }
-
         let url = manifestsDir.appendingPathComponent("\(UUID().uuidString.lowercased()).ndjson")
         FileManager.default.createFile(atPath: url.path, contents: nil)
         let handle = try FileHandle(forWritingTo: url)
@@ -71,21 +65,34 @@ public enum CardScan {
         header["reelName"] = card.reelName ?? NSNull()
         try buffer.append(header)
 
+        var fileCount = 0
+        var clipCount = 0
         var totalBytes: Int64 = 0
         var kinds: [String: Int] = [:]
-        for file in files {
-            totalBytes += file.sizeBytes
-            kinds[file.mediaKind.rawValue, default: 0] += 1
-            var line: JSONObject = ["path": file.relativePath, "size": file.sizeBytes, "kind": file.mediaKind.rawValue]
-            if let mtime = file.modDate { line["mtime"] = JSONLine.timestamp(mtime) }
-            if let clip = clipByPath[file.relativePath] { line["clip"] = clip }
-            try buffer.append(line)
+        try FileScanner.walk(root: root, filter: filter) { files in
+            try autoreleasepool {
+                let clips = ClipDetector.detect(files: files)
+                clipCount += clips.count
+                var clipByPath: [String: String] = [:]
+                for clip in clips {
+                    for member in clip.memberRelativePaths { clipByPath[member] = clip.name }
+                }
+                for file in files {
+                    fileCount += 1
+                    totalBytes += file.sizeBytes
+                    kinds[file.mediaKind.rawValue, default: 0] += 1
+                    var line: JSONObject = ["path": file.relativePath, "size": file.sizeBytes, "kind": file.mediaKind.rawValue]
+                    if let mtime = file.modDate { line["mtime"] = JSONLine.timestamp(mtime) }
+                    if let clip = clipByPath[file.relativePath] { line["clip"] = clip }
+                    try buffer.append(line)
+                }
+            }
         }
-        try buffer.append(["summary": ["files": files.count, "bytes": totalBytes, "clips": clips.count]])
+        try buffer.append(["summary": ["files": fileCount, "bytes": totalBytes, "clips": clipCount]])
         try buffer.flush()
 
         return Result(
-            manifestURL: url, fileCount: files.count, totalBytes: totalBytes, clipCount: clips.count,
+            manifestURL: url, fileCount: fileCount, totalBytes: totalBytes, clipCount: clipCount,
             vendor: card.vendor, reelName: card.reelName, isCameraCard: card.isCameraCard, kinds: kinds
         )
     }

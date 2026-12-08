@@ -22,6 +22,7 @@ extension CopydServer {
             try CopyJobRecord
                 .filter([JobState.running.rawValue, JobState.scheduled.rawValue, JobState.suspended.rawValue]
                     .contains(Column("state")))
+                .filter(Column("isStaging") == false)
                 .order(Column("createdAt"))
                 .fetchAll(db)
         }
@@ -65,19 +66,31 @@ extension CopydServer {
             }
         }
 
-        let jobId = try await engine.createJob(
+        let engine = engine
+        let label = try params.string("label")
+        let hashAlgos = try Self.parseHashAlgos(params.optionalStrings("hashAlgos"))
+        let verifyMode: VerifyMode = try params.enumValue("verifyMode", default: .standard)
+        let maxRetries = max(1, params.int("maxRetries", default: 2))
+        let preserveAttributes: AttributePreservation = try params.enumValue("preserveAttributes", default: .datesPerms)
+        let filter = try Self.parseFilter(params.object("filter"))
+        let eject = params.bool("ejectSourceWhenDone", default: false)
+        // Scanning + inserting a big card takes a while: run it off this
+        // actor so status/pause/cancel stay responsive meanwhile.
+        let jobId = try await Task.detached(priority: .userInitiated) {
+            try engine.createJob(
             source: source,
             destinations: destinations,
-            label: try params.string("label"),
+            label: label,
             targetFolderId: LibraryBundle.rootFolderID,
             mode: mode,
-            hashAlgos: try Self.parseHashAlgos(params.optionalStrings("hashAlgos")),
-            verifyMode: try params.enumValue("verifyMode", default: .standard),
-            maxRetries: max(1, params.int("maxRetries", default: 2)),
-            preserveAttributes: try params.enumValue("preserveAttributes", default: .datesPerms),
-            filter: try Self.parseFilter(params.object("filter")),
-            ejectSourceWhenDone: params.bool("ejectSourceWhenDone", default: false)
-        )
+            hashAlgos: hashAlgos,
+            verifyMode: verifyMode,
+            maxRetries: maxRetries,
+            preserveAttributes: preserveAttributes,
+            filter: filter,
+            ejectSourceWhenDone: eject
+            )
+        }.value
         try saveRef(jobId: jobId, params: params)
         let accepted = try await acceptedJSON(jobId: jobId)
         announceAccepted(accepted, jobId: jobId)
@@ -119,19 +132,23 @@ extension CopydServer {
         let filter = original.filterJSON
             .flatMap { $0.data(using: .utf8) }
             .flatMap { try? JSONDecoder().decode(FileFilter.self, from: $0) }
-        let jobId = try await engine.createJob(
-            source: URL(fileURLWithPath: original.sourcePath),
-            destinations: destinations.map { URL(fileURLWithPath: $0.rootPath) },
-            label: params.optionalString("label") ?? original.label,
-            targetFolderId: LibraryBundle.rootFolderID,
-            mode: original.mode,
-            hashAlgos: Self.parseHashCSV(original.hashAlgos),
-            verifyMode: original.verifyMode,
-            maxRetries: original.maxRetries,
-            preserveAttributes: original.preserveAttributes,
-            filter: filter,
-            ejectSourceWhenDone: original.ejectSourceWhenDone
-        )
+        let engine = engine
+        let label = params.optionalString("label") ?? original.label
+        let jobId = try await Task.detached(priority: .userInitiated) {
+            try engine.createJob(
+                source: URL(fileURLWithPath: original.sourcePath),
+                destinations: destinations.map { URL(fileURLWithPath: $0.rootPath) },
+                label: label,
+                targetFolderId: LibraryBundle.rootFolderID,
+                mode: original.mode,
+                hashAlgos: Self.parseHashCSV(original.hashAlgos),
+                verifyMode: original.verifyMode,
+                maxRetries: original.maxRetries,
+                preserveAttributes: original.preserveAttributes,
+                filter: filter,
+                ejectSourceWhenDone: original.ejectSourceWhenDone
+            )
+        }.value
         try copyRef(from: original.id, to: jobId, params: params)
         let accepted = try await acceptedJSON(jobId: jobId)
         announceAccepted(accepted, jobId: jobId)
@@ -147,11 +164,11 @@ extension CopydServer {
         guard let assetId = original.assetId else {
             throw CopydError.invalidState("job \(original.id) has no asset to verify")
         }
-        let jobId = try await engine.createVerifyJob(
-            assetId: assetId,
-            label: params.optionalString("label") ?? "Verify \(original.label)",
-            hashAlgos: Self.parseHashCSV(original.hashAlgos)
-        )
+        let engine = engine
+        let label = params.optionalString("label") ?? "Verify \(original.label)"
+        let jobId = try await Task.detached(priority: .userInitiated) {
+            try engine.createVerifyJob(assetId: assetId, label: label, hashAlgos: Self.parseHashCSV(original.hashAlgos))
+        }.value
         try copyRef(from: original.id, to: jobId, params: params)
         try await engine.start(jobId: jobId)
         return try await acceptedJSON(jobId: jobId)
@@ -160,9 +177,11 @@ extension CopydServer {
     /// Verifies a folder against an ASC-MHL history (or MHL v1 file).
     func mhlVerify(_ params: Params) async throws -> JSONObject {
         let manifest = URL(fileURLWithPath: try params.string("manifestPath"))
-        let jobId = try await engine.createMHLVerifyJob(
-            manifestURL: manifest, label: params.optionalString("label") ?? "MHL verify \(manifest.lastPathComponent)"
-        )
+        let engine = engine
+        let label = params.optionalString("label") ?? "MHL verify \(manifest.lastPathComponent)"
+        let jobId = try await Task.detached(priority: .userInitiated) {
+            try engine.createMHLVerifyJob(manifestURL: manifest, label: label)
+        }.value
         try saveRef(jobId: jobId, params: params)
         try await engine.start(jobId: jobId)
         return try await acceptedJSON(jobId: jobId)
@@ -171,7 +190,8 @@ extension CopydServer {
     func jobs(_ params: Params) async throws -> JSONObject {
         let limit = min(max(1, params.int("limit", default: 50)), 500)
         let records = try await bundle.dbPool.read { db in
-            try CopyJobRecord.order(Column("createdAt").desc).limit(limit).fetchAll(db)
+            try CopyJobRecord.filter(Column("isStaging") == false)
+                .order(Column("createdAt").desc).limit(limit).fetchAll(db)
         }
         return ["jobs": records.map { jobJSON($0) }]
     }

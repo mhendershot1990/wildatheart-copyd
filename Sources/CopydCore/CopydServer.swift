@@ -73,10 +73,21 @@ public actor CopydServer {
     /// resume); jobs that were merely queued are re-queued automatically.
     @discardableResult
     public func startup(watchVolumes: Bool = true) async throws -> JSONObject {
+        let purged = try await engine.purgeStagingJobs()
         let recovered = try await engine.recoverInterruptedJobs()
         let requeued = try await engine.requeueScheduledJobs()
         if watchVolumes {
             volumeWatcher = VolumeWatcher(server: self)
+        }
+        // Buffer budget shrinks under system memory pressure (see BufferPool);
+        // tell the client so the UI can explain a slowdown.
+        let out = out
+        let pool = BufferPool.shared
+        pool.addPressureObserver { level in
+            out.send([
+                "event": "memoryPressure", "level": level.rawValue,
+                "bufferBudgetBytes": pool.budgetBytes,
+            ])
         }
         let ready: JSONObject = [
             "event": "ready",
@@ -86,6 +97,7 @@ public actor CopydServer {
             "spool": home.spool.path,
             "recoveredJobIds": recovered,
             "requeuedJobIds": requeued,
+            "purgedStagingJobIds": purged,
         ]
         out.send(ready)
         return ready

@@ -301,6 +301,10 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
     /// once this job finishes. Not acted upon until V2-M7; stored now so the
     /// column exists ahead of that milestone.
     public var ejectSourceWhenDone: Bool
+    /// wah-copyd (`v7` migration): `true` while `CopyEngine.createJob` is still
+    /// inserting this job's rows in batches. Staging jobs are never queued,
+    /// recovered or resumed; leftovers from a crash are deleted at startup.
+    public var isStaging: Bool
 
     public init(
         id: String,
@@ -323,7 +327,8 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         maxRetries: Int = 1,
         preserveAttributes: AttributePreservation = .datesPerms,
         filterJSON: String? = nil,
-        ejectSourceWhenDone: Bool = false
+        ejectSourceWhenDone: Bool = false,
+        isStaging: Bool = false
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -346,6 +351,7 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         self.preserveAttributes = preserveAttributes
         self.filterJSON = filterJSON
         self.ejectSourceWhenDone = ejectSourceWhenDone
+        self.isStaging = isStaging
     }
 }
 

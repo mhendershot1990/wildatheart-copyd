@@ -101,6 +101,11 @@ public enum TransferLogWriter {
         }
 
         while let row = try cursor.next() {
+            try autoreleasepool { try fold(row) }
+        }
+        try emit()
+
+        func fold(_ row: Row) throws {
             let taskId: String = row["taskId"]
             if current?.taskId != taskId {
                 try emit()
@@ -131,7 +136,6 @@ public enum TransferLogWriter {
                 current?.dests[destinationId] = dest
             }
         }
-        try emit()
 
         return [
             "files": counts.files, "done": counts.done, "failed": counts.failed,

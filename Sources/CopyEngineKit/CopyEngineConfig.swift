@@ -160,6 +160,11 @@ public struct CopyEngineConfig: Sendable {
     /// default) emits nothing.
     public var eventSink: (@Sendable (EngineEvent) -> Void)?
 
+    /// wah-copyd (M2): where copy/verify I/O buffers come from. The shared
+    /// pool's budget bounds buffer memory across every engine in the process;
+    /// tests may inject a small pool to observe the bound.
+    public var bufferPool: BufferPool
+
     public init(
         chunkSize: Int = 8 * 1024 * 1024,
         maxConcurrentFiles: Int = 4,
@@ -179,7 +184,8 @@ public struct CopyEngineConfig: Sendable {
         onChunk: (@Sendable () -> Void)? = nil,
         preSourceReReadHook: (@Sendable (URL) -> Void)? = nil,
         operatorName: String? = nil,
-        eventSink: (@Sendable (EngineEvent) -> Void)? = nil
+        eventSink: (@Sendable (EngineEvent) -> Void)? = nil,
+        bufferPool: BufferPool = .shared
     ) {
         self.chunkSize = chunkSize
         self.maxConcurrentFiles = maxConcurrentFiles
@@ -195,6 +201,7 @@ public struct CopyEngineConfig: Sendable {
         self.preSourceReReadHook = preSourceReReadHook
         self.operatorName = operatorName
         self.eventSink = eventSink
+        self.bufferPool = bufferPool
     }
 }
 

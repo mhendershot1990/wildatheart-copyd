@@ -55,78 +55,86 @@ public enum FileScanner {
     ///   junk list, which is unconditional either way), and admits only
     ///   files that pass `filter.admits(relativePath:)`.
     public static func scan(root: URL, filter: FileFilter? = nil) throws -> [ScannedFile] {
-        let fm = FileManager.default
-        let resourceKeys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
-
-        guard let enumerator = fm.enumerator(
-            at: root,
-            includingPropertiesForKeys: resourceKeys,
-            options: [],
-            errorHandler: { _, _ in true } // keep going past unreadable entries
-        ) else {
-            return []
-        }
-
-        // `FileManager`'s enumerator resolves symlinks in the directories it walks
-        // (e.g. macOS's /var -> /private/var), so URLs it yields can have a
-        // different resolved path than the exact `root` URL passed in. Resolving
-        // each yielded URL back down (this normalizes away a leading `/private`)
-        // keeps it comparable to `root`.
-        //
-        // wah-copyd fix: the ROOT must be normalized the same way before
-        // counting its components. `resolvingSymlinksInPath` strips a leading
-        // `/private` (`/private/tmp/x` -> `/tmp/x`), so a root passed in its
-        // already-resolved `/private/...` form used to be one component longer
-        // than the URLs it was compared to, silently dropping the first folder
-        // level from every relative path (and making every copy fail).
-        let rootComponentCount = root.resolvingSymlinksInPath().pathComponents.count
         var results: [ScannedFile] = []
-
-        for case let rawURL as URL in enumerator {
-            let url = rawURL.resolvingSymlinksInPath()
-            let name = url.lastPathComponent
-            let values = try rawURL.resourceValues(forKeys: Set(resourceKeys))
-            let isDirectory = values.isDirectory ?? false
-            // V2-M5: an *additional* dotfile skip, layered on top of the hard
-            // junk list, only when a filter opted into it — see `FileFilter.
-            // skipHidden`'s doc for why `filter == nil` never applies this.
-            let isExtraHiddenSkip = (filter?.skipHidden ?? false) && name.hasPrefix(".")
-
-            if isDirectory {
-                if name == skipDirectoryName || skipNames.contains(name) || name.hasPrefix("._") || isExtraHiddenSkip {
-                    enumerator.skipDescendants()
-                }
-                continue
-            }
-
-            if skipNames.contains(name) || name.hasPrefix("._") || isExtraHiddenSkip {
-                continue
-            }
-
-            let relativeComponents = url.pathComponents.dropFirst(rootComponentCount)
-            let relativePath = relativeComponents.joined(separator: "/")
-
-            if let filter, !filter.admits(relativePath: relativePath) {
-                continue
-            }
-
-            let ext = url.pathExtension.lowercased()
-            let sizeBytes = Int64(values.fileSize ?? 0)
-
-            results.append(
-                ScannedFile(
-                    relativePath: relativePath,
-                    fileName: name,
-                    ext: ext,
-                    sizeBytes: sizeBytes,
-                    modDate: values.contentModificationDate,
-                    mediaKind: mediaKind(forExtension: ext)
-                )
-            )
-        }
-
+        try walk(root: root, filter: filter) { results.append(contentsOf: $0) }
         results.sort { $0.relativePath < $1.relativePath }
         return results
+    }
+
+    /// wah-copyd: streaming form of `scan`. Walks `root` depth-first, one
+    /// directory at a time, calling `directory` with that directory's own
+    /// (non-recursive) files — never the whole tree — so memory is bounded
+    /// by the largest single directory rather than the card. Same skip rules,
+    /// filter semantics and relative paths as `scan` (which is built on it).
+    ///
+    /// Directories are visited in sorted order and files arrive sorted by
+    /// name within each call. Each directory listing is read inside its own
+    /// `autoreleasepool`: `FileManager`/`URL` objects are autoreleased, and on
+    /// a background thread with no drained pool a 250k-file walk otherwise
+    /// retained ~1 GB of them until the thread exited. Unreadable
+    /// subdirectories are skipped (as the old enumerator's error handler did).
+    public static func walk(
+        root: URL,
+        filter: FileFilter? = nil,
+        directory: ([ScannedFile]) throws -> Void
+    ) throws {
+        let resourceKeys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+        let keySet = Set(resourceKeys)
+        var stack: [(url: URL, relative: String)] = [(root, "")]
+
+        while let (directoryURL, directoryRelative) = stack.popLast() {
+            var files: [ScannedFile] = []
+            var subdirectories: [(url: URL, relative: String)] = []
+
+            try autoreleasepool {
+                guard let entries = try? FileManager.default.contentsOfDirectory(
+                    at: directoryURL, includingPropertiesForKeys: resourceKeys, options: []
+                ) else { return }
+
+                for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                    let name = url.lastPathComponent
+                    let values = try url.resourceValues(forKeys: keySet)
+                    let isDirectory = values.isDirectory ?? false
+                    // V2-M5: an *additional* dotfile skip, layered on top of the hard
+                    // junk list, only when a filter opted into it — see `FileFilter.
+                    // skipHidden`'s doc for why `filter == nil` never applies this.
+                    let isExtraHiddenSkip = (filter?.skipHidden ?? false) && name.hasPrefix(".")
+                    let relativePath = directoryRelative.isEmpty ? name : directoryRelative + "/" + name
+
+                    if isDirectory {
+                        let skip = name == skipDirectoryName || skipNames.contains(name)
+                            || name.hasPrefix("._") || isExtraHiddenSkip
+                        if !skip { subdirectories.append((url, relativePath)) }
+                        continue
+                    }
+
+                    if skipNames.contains(name) || name.hasPrefix("._") || isExtraHiddenSkip {
+                        continue
+                    }
+                    if let filter, !filter.admits(relativePath: relativePath) {
+                        continue
+                    }
+
+                    let ext = url.pathExtension.lowercased()
+                    files.append(
+                        ScannedFile(
+                            relativePath: relativePath,
+                            fileName: name,
+                            ext: ext,
+                            sizeBytes: Int64(values.fileSize ?? 0),
+                            modDate: values.contentModificationDate,
+                            mediaKind: mediaKind(forExtension: ext)
+                        )
+                    )
+                }
+            }
+
+            if !files.isEmpty {
+                try directory(files)
+            }
+            // Reverse so the stack pops subdirectories in sorted order.
+            stack.append(contentsOf: subdirectories.reversed())
+        }
     }
 
     /// Classifies a file extension into a `MediaKind`. V2-M1: `MediaClassifier`'s

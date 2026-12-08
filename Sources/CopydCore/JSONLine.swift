@@ -10,7 +10,16 @@ public typealias JSONObject = [String: Any]
 public enum JSONLine {
     /// Serializes `object` as a single line (no trailing newline). Keys are
     /// sorted so output is deterministic (golden-transcript tests rely on it).
+    ///
+    /// Wrapped in `autoreleasepool`: `JSONSerialization` returns autoreleased
+    /// Foundation objects, and callers run on background threads whose pools
+    /// aren't drained per call — writing a 250k-line transfer log otherwise
+    /// held ~1.2 GB of them until the write finished.
     public static func encode(_ object: JSONObject) -> String {
+        autoreleasepool { encodeUnpooled(object) }
+    }
+
+    private static func encodeUnpooled(_ object: JSONObject) -> String {
         guard JSONSerialization.isValidJSONObject(object),
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]),
               let line = String(data: data, encoding: .utf8)
