@@ -72,7 +72,14 @@ public enum FileScanner {
         // different resolved path than the exact `root` URL passed in. Resolving
         // each yielded URL back down (this normalizes away a leading `/private`)
         // keeps it comparable to `root`.
-        let rootComponentCount = root.pathComponents.count
+        //
+        // wah-copyd fix: the ROOT must be normalized the same way before
+        // counting its components. `resolvingSymlinksInPath` strips a leading
+        // `/private` (`/private/tmp/x` -> `/tmp/x`), so a root passed in its
+        // already-resolved `/private/...` form used to be one component longer
+        // than the URLs it was compared to, silently dropping the first folder
+        // level from every relative path (and making every copy fail).
+        let rootComponentCount = root.resolvingSymlinksInPath().pathComponents.count
         var results: [ScannedFile] = []
 
         for case let rawURL as URL in enumerator {

@@ -1,35 +1,140 @@
-# Offload
+# wah-copy (`wah-copyd`)
 
-Offload is a macOS media offload tool: register camera cards or arbitrary folders
-into a library, copy their contents to one or more destinations with byte-for-byte
-verification (xxh64), or just index a source in place without copying. Every
-offload/index job is resumable — pause, cancel, and crash recovery are all
-first-class — and every file gets a background-generated thumbnail plus a handful
-of cheap metadata fields (duration, codec, resolution, timecode) once a video or
-image copy/index finishes.
+The copy engine behind Wild at Heart offloads. It replaces Hedge OffShoot. It is a
+headless macOS helper, `wah-copyd`, that the wildatheart Electron launcher starts
+and drives over newline-delimited JSON on stdin/stdout.
+
+What it does:
+
+- Copies a card or folder to one or more destinations from a single read of the
+  source, then verifies every destination byte-for-byte.
+- Hashes with xxh64 always, plus optional xxh3, MD5, SHA-1, SHA-256 and C4.
+  Standard or paranoid verify (paranoid re-reads the source too).
+- Writes ASC-MHL v2 manifests and keeps a durable job queue.
+- Supports pause, resume, cancel and retry, and recovers after a crash.
+- Suspends a job when one of its volumes is removed, and resumes it automatically
+  when the volume comes back.
+- Writes a per-job transfer log (`wah-transfer-log/1`) that the wildatheart
+  server reconciles against the card manifest.
+
+The SwiftUI "Offload" app that used to live here has been retired. Its last
+version is tagged `v2-gui-final`, and its sources are kept, unbuilt, under
+`Archive/OffloadGUI/`.
 
 ## Requirements
 
 - macOS 14 (Sonoma) or later
-- Swift 6.0.3 toolchain (Xcode 16+, or a standalone `swift` toolchain of that
-  version)
-- No other runtime dependencies — pure SPM, one external package (GRDB.swift)
+- Swift 6.0.3 toolchain
+- One external package (GRDB.swift)
 
 ## Building, testing, running
 
-This is a plain Swift Package Manager project — no Xcode project file, no app
-bundle.
-
 ```sh
-swift build            # build all targets
-swift test             # run the full test suite (LibraryKitTests, CopyEngineKitTests, ThumbnailKitTests)
-swift run Offload      # launch the app
+swift build --product wah-copyd     # .build/debug/wah-copyd
+swift test                          # all suites, including CopydCoreTests
+swift build -c release --product wah-copyd   # what the launcher bundles
 ```
 
-`swift run` launches a bare, unsandboxed executable (there's no `.app` bundle or
-code signing in v1 — see Limitations below), so the very first thing the app does
-on launch is force itself into the foreground (`NSApplication.setActivationPolicy`
-+ `activate`) since a bare executable otherwise never gets a key window.
+```
+wah-copyd [--home <dir>] [--spool <dir>] [--no-volume-watch] [--version]
+```
+
+| Path | Default |
+|---|---|
+| `--home` | `~/Library/Application Support/WildAtHeart/copyd` |
+| `--spool` | `<home>/../transfer-spool` |
+
+The home folder holds:
+
+- `copyd.offloadlib/`: the SQLite library (queue, tasks, hashes, job refs)
+- `transfer-logs/<jobId>.ndjson`
+- `manifests/<scanId>.ndjson`
+
+The helper exits on the `shutdown` command, when stdin closes (the launcher went
+away) or on SIGTERM/SIGINT. Before exiting it pauses every running or queued job
+so it can be resumed later.
+
+## Protocol (`wah-copyd/1`)
+
+One JSON object per line, in both directions.
+
+```jsonc
+// request
+{"id": 7, "cmd": "startJob", "params": {...}}
+// response (exactly one per request, same id)
+{"id": 7, "ok": true, "result": {...}}
+{"id": 7, "ok": false, "error": {"code": "bad_request|unknown_command|not_found|invalid_state|failed", "message": "..."}}
+// event (unsolicited, no id)
+{"event": "progress", "jobId": "...", "bytesDone": 123, "filesDone": 4, "externalRef": "..."}
+```
+
+Requests are handled concurrently, so match responses to requests by `id`.
+
+### Commands
+
+| cmd | params | result |
+|---|---|---|
+| `hello` | none | protocol, version, home, spool, pid, supported hash algorithms |
+| `status` | none | queue order, active jobs, number of spool files waiting |
+| `scan` | `source`, `filter?` | summary: `fileCount`, `totalBytes`, `clipCount`, `vendor`, `reelName`, `isCameraCard`, `kinds`, `manifestPath`. The file list stays in the NDJSON manifest; it never goes over the pipe. |
+| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `externalRef?`, `metadata?`, `start?` (default true) | job detail, including destination ids |
+| `pause`, `resume`, `cancel` | `jobId` | job detail |
+| `retry` | `jobId` (a paused, suspended or failed job) | job detail. Only failed and unfinished files run again. |
+| `rerun` | `jobId`, `label?`, `externalRef?`, `start?` | new job with the original job's settings |
+| `verify` | `jobId` | new job that re-hashes every verified copy the earlier job made |
+| `mhlVerify` | `manifestPath`, `label?` | new job that checks a folder against its ASC-MHL history or an MHL v1 file |
+| `moveJob` | `jobId`, `direction` (`up`, `down`) | queue order |
+| `jobs` | `limit?` | recent jobs |
+| `job` | `jobId` | job detail |
+| `transferLog` | `jobId` | rewrites the transfer log and returns `transferLogPath` |
+| `shutdown` | none | pauses jobs, then exits |
+
+`externalRef` is the client's id for the job (for wildatheart, the server's
+offload uuid). `metadata` is any JSON object. Both are echoed on every event for
+that job.
+
+### Events
+
+| event | when |
+|---|---|
+| `ready` | startup finished. Lists `recoveredJobIds` (found mid-run, left paused) and `requeuedJobIds` (were queued, queued again). |
+| `jobAccepted` | a job was created |
+| `jobState` | a job's state changed (`scheduled`, `running`, `paused`, `suspended`, `cancelled`, `completed`, `failed`). `completed` is sent only after MHL manifests are on disk. |
+| `progress` | at most 4 per second per job, plus one per finished file |
+| `fileFinished` | a file finished a copy and verify attempt. Includes source hashes and each destination's result. |
+| `jobCompleted` | a completed or failed job's transfer log is written (`transferLogPath`) |
+| `volumeRemoved` | a running job's volume unmounted; the job is suspended |
+| `autoResumed` | a suspended job's volumes are all back; the job was resumed |
+| `shutdown`, `fatal`, `internalError` | lifecycle and diagnostics |
+
+### Server spool
+
+The helper writes events that the wildatheart server must receive to the spool
+folder itself, as `<epoch-ms>-<spool_id>.json`, so they survive a launcher crash:
+
+- `job.accepted`
+- `job.state`
+- `job.completed` (with `transferLogPath`)
+- `file.failed`
+- `volume.removed`
+
+The launcher's spool sender POSTs them to `/hooks/transfer/events` in order and
+deletes each file after a 2xx response.
+
+### Transfer log (`wah-transfer-log/1`)
+
+NDJSON:
+
+1. A header: job, source, hash algorithms, verify mode, destinations, `externalRef`.
+2. One line per file:
+   `{"path", "size", "state", "attempt", "source": {algo: hash}, "destinations": {destId: {"state", "xxh64"}}, "error"?}`
+3. A footer: `{"summary": {"files", "done", "failed", "pending", "bytesDone"}}`
+
+It is written from a database cursor, so memory use doesn't depend on how many
+files the job has.
+
+> The sections below describe the engine and library format inherited from the
+> Offload app. Where they mention UI, they refer to the archived GUI.
 
 ## Library bundle format
 

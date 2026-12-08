@@ -73,6 +73,29 @@ public actor CopyEngine {
     /// to land on `.paused`/`.cancelled` instead of `.completed`/`.failed`.
     private var pendingStopTarget: [String: JobState] = [:]
 
+    /// wah-copyd: event-driven coordination replacing the old 5 ms polling
+    /// loops. Every actor-state change that a waiter might care about (a job
+    /// enqueued, a job finishing its run, a scheduled job stopped) bumps
+    /// `changeGeneration` and resumes every parked waiter, which then re-checks
+    /// its own condition. Because the check-then-park happens synchronously on
+    /// the actor (no suspension in between), no wakeup can be lost.
+    private var changeGeneration = 0
+    private var changeWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func notifyChange() {
+        changeGeneration += 1
+        let waiters = changeWaiters
+        changeWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Returns as soon as `changeGeneration` differs from `generation` —
+    /// immediately, if a change already happened since the caller sampled it.
+    private func waitForChange(since generation: Int) async {
+        guard changeGeneration == generation else { return }
+        await withCheckedContinuation { changeWaiters.append($0) }
+    }
+
     public init(bundle: LibraryBundle, config: CopyEngineConfig = CopyEngineConfig()) {
         self.bundle = bundle
         self.config = config
@@ -507,6 +530,7 @@ public actor CopyEngine {
 
     /// Starts the background driver `Task` if one isn't already draining the queue.
     private func kickDriver() {
+        notifyChange()
         guard !isDriving else { return }
         isDriving = true
         Task { await self.driveQueue() }
@@ -521,15 +545,17 @@ public actor CopyEngine {
     /// every new `start`/`resume` call.
     private func driveQueue() async {
         while true {
+            let generation = changeGeneration
             let launchedAny = await launchEligibleJobs()
             if queue.isEmpty, runningJobIds.isEmpty {
                 break
             }
             if !launchedAny {
-                try? await Task.sleep(nanoseconds: 5_000_000)
+                await waitForChange(since: generation)
             }
         }
         isDriving = false
+        notifyChange()
     }
 
     /// Scans `queue` front-to-back once, launching (removing from `queue`, adding
@@ -588,6 +614,7 @@ public actor CopyEngine {
     private func finishRunning(jobId: String) {
         runningJobIds.remove(jobId)
         runningVolumeSets[jobId] = nil
+        notifyChange()
     }
 
     /// V2-M5: `jobId`'s volume set — its source's volume identity plus every one
@@ -723,6 +750,8 @@ public actor CopyEngine {
         switch branch {
         case .wasScheduled:
             queue.removeAll { $0 == jobId }
+            config.eventSink?(.jobState(jobId: jobId, state: target, errorSummary: nil))
+            notifyChange()
 
         case .wasRunning, .alreadyStopping:
             // Last-writer-wins if pause and cancel race: whichever call observes
@@ -760,7 +789,7 @@ public actor CopyEngine {
     /// reasoning above still holds per-job.
     private func waitUntilNoLongerActive(jobId: String) async {
         while runningJobIds.contains(jobId) {
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            await waitForChange(since: changeGeneration)
         }
     }
 
@@ -798,7 +827,45 @@ public actor CopyEngine {
         }
 
         queue.append(jobId)
+        config.eventSink?(.jobState(jobId: jobId, state: .scheduled, errorSummary: nil))
         kickDriver()
+    }
+
+    /// wah-copyd: like `resume`, but also accepts a `.failed` job — the
+    /// launcher's "Retry" action on a finished-with-failures offload. Failed
+    /// tasks are reset (attempt + 1) and re-run; `done` tasks are skipped, so
+    /// only the files that didn't verify are copied again.
+    public func retry(jobId: String) async throws {
+        try await bundle.dbPool.write { db in
+            guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else {
+                throw CopyEngineError.jobNotFound(jobId)
+            }
+            guard job.state == .failed else { return }
+            job.state = .paused
+            job.errorSummary = nil
+            try job.update(db)
+        }
+        try await resume(jobId: jobId)
+    }
+
+    /// wah-copyd: the scheduled queue lives in memory, so a job that was
+    /// `.scheduled` (queued, never started) when the process exited would
+    /// otherwise sit in the database forever. Re-enqueues every such job in
+    /// creation order. Call once at startup, after `recoverInterruptedJobs`.
+    @discardableResult
+    public func requeueScheduledJobs() async throws -> [String] {
+        let ids = try await bundle.dbPool.read { db in
+            try CopyJobRecord
+                .filter(Column("state") == JobState.scheduled.rawValue)
+                .order(Column("createdAt"))
+                .fetchAll(db)
+                .map(\.id)
+        }
+        let fresh = ids.filter { !queue.contains($0) && !runningJobIds.contains($0) }
+        guard !fresh.isEmpty else { return [] }
+        queue.append(contentsOf: fresh)
+        kickDriver()
+        return fresh
     }
 
     // MARK: - Crash recovery
@@ -884,6 +951,7 @@ public actor CopyEngine {
     /// chosen over a continuation registry.
     public func awaitJob(jobId: String) async throws -> JobState {
         while true {
+            let generation = changeGeneration
             guard let state = try await bundle.dbPool.read({ db in
                 try CopyJobRecord.fetchOne(db, key: jobId)?.state
             }) else {
@@ -896,12 +964,15 @@ public actor CopyEngine {
                 // hand the terminal state to the caller until the run has fully
                 // returned, so "awaited job" implies "manifests on disk".
                 if runningJobIds.contains(jobId) {
-                    try await Task.sleep(nanoseconds: 5_000_000)
+                    await waitForChange(since: generation)
                     continue
                 }
                 return state
             case .scheduled, .running, .suspended:
-                try await Task.sleep(nanoseconds: 5_000_000)
+                // Every transition out of these states is followed by a
+                // `notifyChange` (runJob's tail -> `finishRunning`, or
+                // `requestStop`'s scheduled branch).
+                await waitForChange(since: generation)
             }
         }
     }
@@ -909,7 +980,7 @@ public actor CopyEngine {
     /// Waits until the engine's queue is empty and no job is running.
     public func waitUntilIdle() async {
         while isDriving || !runningJobIds.isEmpty || !queue.isEmpty {
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            await waitForChange(since: changeGeneration)
         }
     }
 
@@ -951,6 +1022,7 @@ public actor CopyEngine {
             return true
         }) ?? false
         guard shouldRun else { return }
+        config.eventSink?(.jobState(jobId: jobId, state: .running, errorSummary: nil))
 
         // Reuse an existing flag if `pause`/`cancel` already raced ahead of us and
         // registered one (and possibly already set it) — never clobber that.
@@ -974,7 +1046,18 @@ public actor CopyEngine {
             try CopyDestinationRecord.filter(Column("jobId") == jobId).fetchAll(db)
         }) ?? []
 
-        let tracker = ProgressTracker(dbPool: dbPool, jobId: jobId)
+        // Seed from already-done tasks so a resumed job's counters continue.
+        let base = (try? await dbPool.read { db -> (Int64, Int) in
+            let row = try Row.fetchOne(
+                db,
+                sql: "SELECT COALESCE(SUM(sizeBytes), 0), COUNT(*) FROM copyTask WHERE jobId = ? AND state = ?",
+                arguments: [jobId, TaskState.done.rawValue]
+            )
+            return (row?[0] ?? 0, row?[1] ?? 0)
+        }) ?? (0, 0)
+        let tracker = ProgressTracker(
+            dbPool: dbPool, jobId: jobId, baseBytes: base.0, baseFiles: base.1, eventSink: jobConfig.eventSink
+        )
 
         /// Runs one pass over exactly `passTasks`, bounded to
         /// `config.maxConcurrentFiles` concurrent files, dispatching each to the
@@ -1138,6 +1221,14 @@ public actor CopyEngine {
                     jobId: jobId, destinations: completedDestinations, operatorName: jobConfig.operatorName, dbPool: dbPool
                 )
             }
+        }
+
+        // wah-copyd: announce the settled state only now — after destination
+        // settling, the end-of-job flush and MHL writes — so a client that sees
+        // `.completed` can rely on manifests being on disk.
+        if let sink = jobConfig.eventSink,
+           let settled = try? await dbPool.read({ db in try CopyJobRecord.fetchOne(db, key: jobId) }) {
+            sink(.jobState(jobId: jobId, state: settled.state, errorSummary: settled.errorSummary))
         }
     }
 
@@ -1346,6 +1437,10 @@ public actor CopyEngine {
                 t.errorMessage = writeFailure
                 try t.update(db)
             }
+            config.eventSink?(.fileFinished(FileFinishedEvent(
+                jobId: task.jobId, taskId: task.id, relativePath: task.relativePath, sizeBytes: task.sizeBytes,
+                attempt: task.attempt, success: false, sourceHashes: [:], destinations: [], errorMessage: writeFailure
+            )))
             return
         }
 
@@ -1448,6 +1543,26 @@ public actor CopyEngine {
                         .insert(db, onConflict: .replace)
                 }
             }
+        }
+
+        if let sink = config.eventSink {
+            let settled = try? dbPool.read { db in try CopyTaskRecord.fetchOne(db, key: task.id) }
+            sink(.fileFinished(FileFinishedEvent(
+                jobId: task.jobId,
+                taskId: task.id,
+                relativePath: task.relativePath,
+                sizeBytes: task.sizeBytes,
+                attempt: task.attempt,
+                success: success,
+                sourceHashes: Dictionary(uniqueKeysWithValues: outcome.sourceHashes.map { ($0.key.rawValue, $0.value) }),
+                destinations: outcome.destinationResults.map {
+                    FileFinishedEvent.Destination(
+                        destinationId: $0.destinationId, rootPath: $0.rootPath,
+                        verified: $0.verified, errorMessage: $0.errorMessage
+                    )
+                },
+                errorMessage: success ? nil : (settled?.errorMessage ?? outcome.paranoidMismatch)
+            )))
         }
     }
 

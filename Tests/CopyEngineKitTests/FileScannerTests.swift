@@ -10,6 +10,22 @@ final class FileScannerTests: XCTestCase {
         return url
     }
 
+    /// Regression (wah-copyd): a root given in its `/private/...` form (what
+    /// e.g. a scratch dir under `/private/tmp` or `/private/var/folders`
+    /// looks like once resolved) used to lose its first folder level from
+    /// every relative path.
+    func testPrivatePrefixedRootKeepsSubfolders() throws {
+        let temp = try makeTempDir()
+        let resolved = temp.resolvingSymlinksInPath().path   // e.g. /var/folders/...
+        let privateRoot = URL(fileURLWithPath: resolved.hasPrefix("/private") ? resolved : "/private" + resolved)
+        let clipDir = privateRoot.appendingPathComponent("A001_C001.RDC", isDirectory: true)
+        try FileManager.default.createDirectory(at: clipDir, withIntermediateDirectories: true)
+        try Data("r3d".utf8).write(to: clipDir.appendingPathComponent("A001_C001_001.R3D"))
+
+        let files = try FileScanner.scan(root: privateRoot)
+        XCTAssertEqual(files.map(\.relativePath), ["A001_C001.RDC/A001_C001_001.R3D"])
+    }
+
     func testScannerSkipsJunkAndOrdersDeterministically() throws {
         let root = try makeTempDir()
         let fm = FileManager.default

@@ -154,6 +154,12 @@ public struct CopyEngineConfig: Sendable {
     /// `MHLCreatorInfo`'s own default.
     public var operatorName: String?
 
+    /// wah-copyd: receives `EngineEvent`s (job state changes, throttled
+    /// progress, per-file outcomes). Called synchronously on whatever thread
+    /// produced the event, so it must be cheap and thread-safe. `nil` (the
+    /// default) emits nothing.
+    public var eventSink: (@Sendable (EngineEvent) -> Void)?
+
     public init(
         chunkSize: Int = 8 * 1024 * 1024,
         maxConcurrentFiles: Int = 4,
@@ -172,7 +178,8 @@ public struct CopyEngineConfig: Sendable {
         shouldStop: @escaping @Sendable () -> Bool = { false },
         onChunk: (@Sendable () -> Void)? = nil,
         preSourceReReadHook: (@Sendable (URL) -> Void)? = nil,
-        operatorName: String? = nil
+        operatorName: String? = nil,
+        eventSink: (@Sendable (EngineEvent) -> Void)? = nil
     ) {
         self.chunkSize = chunkSize
         self.maxConcurrentFiles = maxConcurrentFiles
@@ -187,6 +194,7 @@ public struct CopyEngineConfig: Sendable {
         self.onChunk = onChunk
         self.preSourceReReadHook = preSourceReReadHook
         self.operatorName = operatorName
+        self.eventSink = eventSink
     }
 }
 

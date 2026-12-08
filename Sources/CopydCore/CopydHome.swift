@@ -1,0 +1,40 @@
+import Foundation
+
+/// On-disk layout of the helper's state directory. Production default is
+/// `~/Library/Application Support/WildAtHeart/copyd`; tests pass a temp dir.
+///
+/// ```
+/// <home>/
+///   copyd.offloadlib/        LibraryBundle (GRDB SQLite, WAL) — queue, tasks, hashes
+///   transfer-logs/<job>.ndjson   wah-transfer-log/1, written when a job settles
+///   manifests/<scan>.ndjson      card manifests produced by `scan`
+/// <spool>/                   server-bound events (default: ../transfer-spool)
+/// ```
+public struct CopydHome: Sendable {
+    public let root: URL
+    public let spool: URL
+
+    public init(root: URL, spool: URL? = nil) {
+        self.root = root
+        self.spool = spool ?? root.deletingLastPathComponent().appendingPathComponent("transfer-spool", isDirectory: true)
+    }
+
+    public static var defaultRoot: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/WildAtHeart/copyd", isDirectory: true)
+    }
+
+    public var libraryURL: URL { root.appendingPathComponent("copyd.offloadlib", isDirectory: true) }
+    public var transferLogs: URL { root.appendingPathComponent("transfer-logs", isDirectory: true) }
+    public var manifests: URL { root.appendingPathComponent("manifests", isDirectory: true) }
+
+    public func transferLogURL(jobId: String) -> URL {
+        transferLogs.appendingPathComponent("\(jobId).ndjson")
+    }
+
+    public func createDirectories() throws {
+        for dir in [root, transferLogs, manifests, spool] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+    }
+}
