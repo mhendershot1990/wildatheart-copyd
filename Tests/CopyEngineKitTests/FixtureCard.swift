@@ -62,14 +62,15 @@ enum FixtureCard {
     /// Deterministic seeded byte generator: byte[i] = f(seed, i). Not random — the
     /// same seed+count always produces the same bytes, so hashes are stable.
     static func deterministicData(seed: UInt64, count: Int) -> Data {
-        var data = Data(count: count)
-        data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            for i in 0..<count {
-                let value = (UInt64(i) &* 2_654_435_761 &+ seed) & 0xFF
-                bytes[i] = UInt8(value)
-            }
-        }
+        // Byte i is the low byte of (i * 2654435761 + seed), which depends only on i mod 256,
+        // so the content repeats every 256 bytes. Build one period and copy it: the same bytes as
+        // computing each one, without ~2 s per MB of per-byte work in a debug build.
+        let period = (0..<256).map { i in UInt8((UInt64(i) &* 2_654_435_761 &+ seed) & 0xFF) }
+        var data = Data(capacity: count)
+        var chunk = Data(period)
+        while chunk.count < min(count, 1 << 20) { chunk.append(chunk) }
+        while data.count + chunk.count <= count { data.append(chunk) }
+        data.append(chunk.prefix(count - data.count))
         return data
     }
 }

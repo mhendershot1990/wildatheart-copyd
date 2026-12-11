@@ -74,7 +74,7 @@ final class ResumeTests: XCTestCase {
     /// Starts the job, waits for the gate (chunk N), pauses, then releases the gate.
     private func pauseMidFile(_ engine: CopyEngine, jobId: String, gate: Gate) async throws {
         try await engine.start(jobId: jobId)
-        gate.reached.wait()
+        await gate.reached.waitAsync()
         let pause = Task { await engine.pause(jobId: jobId) }
         try await Task.sleep(nanoseconds: 50_000_000)
         gate.release.signal()
