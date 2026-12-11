@@ -111,6 +111,56 @@ final class V2M5EngineTests: XCTestCase {
         )
     }
 
+    /// wah-copyd: one file failing (here: corrupted at every destination)
+    /// fails the job and both destinations, but each destination still gets
+    /// an ASC-MHL generation listing exactly the files it verified — the proof
+    /// of the good copies isn't lost. A later retry writes the next
+    /// generation with every file.
+    func testFailedJobStillWritesMHLForTheVerifiedFiles() async throws {
+        let sourceParent = try makeTempDir()
+        let layout = try SmallFixture.make(in: sourceParent, fileCount: 3)
+        let dest1 = try makeTempDir().appendingPathComponent("dest1", isDirectory: true)
+        let dest2 = try makeTempDir().appendingPathComponent("dest2", isDirectory: true)
+        let bad = layout.mediaRelativePaths[1]
+        let good = layout.mediaRelativePaths.filter { $0 != bad }
+
+        let bundle = try makeBundle()
+        let corruptor = BadFileCorruptor(relativePath: bad)
+        let engine = CopyEngine(bundle: bundle, config: CopyEngineConfig(preVerifyHook: { corruptor.hook($0) }))
+        let jobId = try await engine.createJob(
+            source: layout.rootURL, destinations: [dest1, dest2], label: "partial-mhl",
+            targetFolderId: LibraryBundle.rootFolderID, mode: .offload
+        )
+        try await engine.start(jobId: jobId)
+        let firstState = try await engine.awaitJob(jobId: jobId)
+        XCTAssertEqual(firstState, .failed)
+        XCTAssertTrue(try destinations(for: jobId, in: bundle).allSatisfy { $0.status == .failed },
+                      "a destination missing a file stays `.failed` even though it gets a manifest")
+
+        for dest in [dest1, dest2] {
+            let ascmhl = dest.appendingPathComponent("ascmhl")
+            let generation = try MHLReader.readLatestGeneration(ascmhlFolder: ascmhl)
+            XCTAssertEqual(generation.entries.map(\.relativePath).sorted(), good,
+                           "the generation lists only the verified files at \(dest.lastPathComponent)")
+            XCTAssertTrue(generation.entries.allSatisfy { $0.hashes[.xxh64]?.isEmpty == false })
+            let files = try FileManager.default.contentsOfDirectory(atPath: ascmhl.path).filter { $0.hasSuffix(".mhl") }
+            XCTAssertEqual(files.count, 1)
+        }
+
+        // Retry once the file copies cleanly: a second generation lists all three.
+        corruptor.enabled = false
+        try await engine.retry(jobId: jobId)
+        let retriedState = try await engine.awaitJob(jobId: jobId)
+        XCTAssertEqual(retriedState, .completed)
+        for dest in [dest1, dest2] {
+            let ascmhl = dest.appendingPathComponent("ascmhl")
+            let generation = try MHLReader.readLatestGeneration(ascmhlFolder: ascmhl)
+            XCTAssertEqual(generation.entries.map(\.relativePath).sorted(), layout.mediaRelativePaths)
+            let files = try FileManager.default.contentsOfDirectory(atPath: ascmhl.path).filter { $0.hasSuffix(".mhl") }
+            XCTAssertEqual(files.count, 2)
+        }
+    }
+
     // MARK: 2. Automatic retry policy
 
     /// Corrupts one destination's write on the FIRST attempt only (via a
@@ -288,6 +338,30 @@ final class V2M5EngineTests: XCTestCase {
             lock.unlock()
             guard shouldCorrupt else { return }
             guard let handle = try? FileHandle(forWritingTo: url) else { return }
+            defer { try? handle.close() }
+            try? handle.seek(toOffset: 0)
+            handle.write(Data([0xFF]))
+        }
+    }
+
+    /// Corrupts one card file at every destination while `enabled`.
+    private final class BadFileCorruptor: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isEnabled = true
+        private let relativePath: String
+
+        init(relativePath: String) {
+            self.relativePath = relativePath
+        }
+
+        var enabled: Bool {
+            get { lock.withLock { isEnabled } }
+            set { lock.withLock { isEnabled = newValue } }
+        }
+
+        func hook(_ url: URL) {
+            guard enabled, url.path.hasSuffix("/" + relativePath),
+                  let handle = try? FileHandle(forWritingTo: url) else { return }
             defer { try? handle.close() }
             try? handle.seek(toOffset: 0)
             handle.write(Data([0xFF]))
