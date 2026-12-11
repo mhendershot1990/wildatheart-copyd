@@ -85,7 +85,7 @@ final class V2M7EngineTests: XCTestCase {
         }
 
         try await engine.start(jobId: jobIdA)
-        gate.reached.wait() // job A is now blocked mid-copy of its only file.
+        await gate.reached.waitAsync() // job A is now blocked mid-copy of its only file.
 
         try await engine.start(jobId: jobIdB)
         try await engine.start(jobId: jobIdC)
@@ -146,7 +146,7 @@ final class V2M7EngineTests: XCTestCase {
         )
 
         try await engine.start(jobId: jobId)
-        gate.reached.wait()
+        await gate.reached.waitAsync()
 
         XCTAssertEqual(try job(jobId, in: bundle)?.state, .running)
         await engine.moveScheduledJob(jobId: jobId, direction: .up) // no-op: not in `queue`.
