@@ -1,7 +1,43 @@
 import GRDB
 
 /// The library's schema migrations.
+///
+/// ## Rollbacks: rules for every new migration
+///
+/// The launcher can roll a Mac back to an older build, so an OLDER helper may
+/// open a store that a NEWER helper already migrated. GRDB ignores applied
+/// migrations it doesn't know (it doesn't throw), so the older binary just
+/// runs against the newer schema. The `schemaCompat` table (created by "v10")
+/// decides whether that is safe: it holds `minReaderLevel`, the lowest
+/// `Migrations.readerLevel` that can use the store. `LibraryBundle.open`
+/// checks it read-only before migrating and throws
+/// `LibraryError.storeNewerThanHelper` (never erasing or rewriting the store)
+/// when this binary is too old.
+///
+/// - **Additive** changes don't bump the marker: a new table, a new nullable
+///   column, or a new column with a DEFAULT; a new index. Older code ignores
+///   them, and the rows it inserts get NULL/the default, so newer code must
+///   cope with that.
+/// - **Breaking** changes do bump it: renaming or dropping a table/column,
+///   a new NOT NULL column without a default, a narrower CHECK, a change to
+///   what an existing column means, or data older code would misread. In the
+///   migration, call `try Migrations.requireReaderLevel(N, by: "<id>", db)`
+///   and raise `readerLevel` to `N` in the same commit.
+/// - Never edit or reorder a migration that has shipped.
 enum Migrations {
+    /// The schema compatibility level this binary understands. Raise it (and
+    /// call `requireReaderLevel` in the migration) only for a breaking change.
+    static let readerLevel = 1
+
+    /// Marks the store as unusable by binaries whose `readerLevel` is below
+    /// `level`. Call from inside a breaking migration; never lowers the level.
+    static func requireReaderLevel(_ level: Int, by migration: String, _ db: Database) throws {
+        try db.execute(
+            sql: "UPDATE schemaCompat SET minReaderLevel = ?, setBy = ? WHERE id = 1 AND minReaderLevel < ?",
+            arguments: [level, migration, level]
+        )
+    }
+
     /// Builds a `DatabaseMigrator` with all registered migrations, in order.
     /// Tests that need a database frozen at an earlier schema version call
     /// `migrate(_:upTo:)` on the result — a plain GRDB `DatabaseMigrator`
@@ -412,6 +448,17 @@ enum Migrations {
             try db.alter(table: CopyTaskRecord.databaseTableName) { t in
                 t.add(column: "targetBase", .text)
             }
+        }
+
+        // Rollback safety: the "minimum compatible reader" marker (see the
+        // rules at the top of this file). One row, always id 1.
+        migrator.registerMigration("v10") { db in
+            try db.create(table: "schemaCompat") { t in
+                t.column("id", .integer).primaryKey().check { $0 == 1 }
+                t.column("minReaderLevel", .integer).notNull()
+                t.column("setBy", .text).notNull()
+            }
+            try db.execute(sql: "INSERT INTO schemaCompat (id, minReaderLevel, setBy) VALUES (1, 1, 'v10')")
         }
 
         return migrator

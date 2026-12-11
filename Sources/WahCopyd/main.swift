@@ -36,7 +36,7 @@ do {
         home: home, out: out, ffprobe: FFprobe.locate(explicit: argument("--ffprobe")), onShutdown: { exit(0) }
     )
 } catch {
-    out.send(["event": "fatal", "message": "cannot open state at \(home.root.path): \(error)"])
+    out.send(CopydFatal.openFailed(home: home, error: error))
     exit(1)
 }
 
@@ -44,7 +44,7 @@ Task {
     do {
         try await server.startup(watchVolumes: !CommandLine.arguments.contains("--no-volume-watch"))
     } catch {
-        out.send(["event": "fatal", "message": "startup failed: \(error)"])
+        out.send(CopydFatal.startupFailed(error: error))
         exit(1)
     }
 
