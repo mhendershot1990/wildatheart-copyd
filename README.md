@@ -134,6 +134,13 @@ that job.
 | `autoResumed` | a suspended job's volumes are all back; the job was resumed |
 | `shutdown`, `fatal`, `internalError` | lifecycle and diagnostics |
 
+`fatal` means the helper can't start; it exits 1 right after. Its `code` is
+`store_newer_than_helper` (a newer helper migrated the store with a breaking
+change; the line also has `storeMinReaderLevel`, `helperReaderLevel`,
+`helperVersion`, `setBy` and `unknownMigrations`, and the store is left
+untouched; see "Schema compatibility"), `state_unavailable` (the state
+directory or store can't be opened) or `startup_failed`.
+
 ### Server spool
 
 The helper writes events that the wildatheart server must receive to the spool
@@ -271,6 +278,32 @@ plain folder Offload manages) containing:
 Everything else (job state, hashes, verified-copy records, per-file metadata) lives
 in `library.sqlite`; nothing about a job's progress or a file's verification status
 is ever stored anywhere else.
+
+### Schema compatibility (rollbacks)
+
+The launcher can roll a Mac back to an older build, so an older `wah-copyd` may
+open a `library.sqlite` that a newer one already migrated. GRDB skips applied
+migrations it doesn't know (it doesn't throw), so the older helper simply runs
+against the newer schema. The `schemaCompat` table (migration `v10`) says
+whether that is safe: `minReaderLevel` is the lowest reader level that can use
+the store, and each binary has its own reader level (`Migrations.readerLevel`,
+currently 1). Before migrating, the helper reads the marker read-only. If the
+store needs a higher level, it prints `fatal` with code
+`store_newer_than_helper`, exits 1, and leaves the store, job queue and spool
+exactly as they were, so the newer build can pick them up again.
+
+Rule for every new migration (also at the top of `Migrations.swift`):
+
+- **Additive changes don't bump the marker.** A new table, a nullable column, a
+  column with a DEFAULT, or an index. Older helpers ignore them, and rows they
+  insert get NULL or the default, which newer code must accept.
+- **Breaking changes bump it.** Renaming or dropping a table or column, a NOT
+  NULL column without a default, a narrower CHECK, or changing what existing
+  data means. Call `Migrations.requireReaderLevel(N, by: "<id>", db)` in the
+  migration and raise `Migrations.readerLevel` to `N` in the same change.
+
+Builds from before `v10` don't check the marker, so the safe rollback floor is
+the first build that includes it.
 
 ## ASC-MHL note
 

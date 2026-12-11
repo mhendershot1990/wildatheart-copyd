@@ -1,5 +1,7 @@
 import CopydCore
 import Foundation
+import GRDB
+import LibraryKit
 import XCTest
 
 /// Drives the real `wah-copyd` binary over its stdin/stdout pipes — the
@@ -46,6 +48,42 @@ final class WahCopydProcessTests: XCTestCase {
         XCTAssertEqual(shutdown["reason"] as? String, "stdin closed")
         process.waitUntilExit()
         XCTAssertEqual(process.terminationStatus, 0)
+    }
+
+    /// After a rollback onto a store with a breaking newer migration, the real
+    /// binary prints `fatal` / `store_newer_than_helper`, exits 1, and leaves
+    /// the store byte-identical.
+    func testBinaryRefusesStoreNewerThanHelper() throws {
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binaryURL.path), "wah-copyd not built")
+        let fixture = try CopydFixture()
+        defer { fixture.cleanup() }
+        try fixture.home.createDirectories()
+        let bundle = try LibraryBundle.create(at: fixture.home.libraryURL)
+        try bundle.dbPool.write { db in
+            try db.execute(sql: """
+                INSERT INTO grdb_migrations (identifier) VALUES ('v99_future');
+                UPDATE schemaCompat SET minReaderLevel = 2, setBy = 'v99_future' WHERE id = 1;
+                """)
+        }
+        try bundle.dbPool.close()
+        let dbURL = fixture.home.libraryURL.appendingPathComponent("library.sqlite")
+        let before = try Data(contentsOf: dbURL)
+
+        let process = Process()
+        process.executableURL = binaryURL
+        process.arguments = ["--home", fixture.home.root.path, "--no-volume-watch"]
+        let output = Pipe()
+        process.standardInput = Pipe()
+        process.standardOutput = output
+        try process.run()
+
+        let fatal = try LineReader(handle: output.fileHandleForReading).next { $0["event"] as? String == "fatal" }
+        XCTAssertEqual(fatal["code"] as? String, "store_newer_than_helper")
+        XCTAssertEqual(fatal["storeMinReaderLevel"] as? Int, 2)
+        XCTAssertEqual(fatal["helperReaderLevel"] as? Int, 1)
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 1)
+        XCTAssertEqual(try Data(contentsOf: dbURL), before)
     }
 }
 

@@ -59,7 +59,44 @@ public struct LibraryBundle: Sendable {
         )
     }
 
+    /// The schema compatibility level this binary can read (see the rules at
+    /// the top of `Migrations.swift`).
+    public static var schemaReaderLevel: Int { Migrations.readerLevel }
+
+    /// The newest migration this binary knows.
+    public static var latestKnownMigration: String { Migrations.makeMigrator().migrations.last ?? "" }
+
+    /// Throws `LibraryError.storeNewerThanHelper` if a newer helper made the
+    /// store unusable by this one. Opens the file read-only, so it never
+    /// writes. A store without the marker (older than "v10") is compatible.
+    static func checkCompatibility(dbPath: String) throws {
+        var config = Configuration()
+        config.readonly = true
+        let queue = try DatabaseQueue(path: dbPath, configuration: config)
+        defer { try? queue.close() }
+        let migrator = Migrations.makeMigrator()
+        let found: (level: Int, setBy: String, unknown: [String])? = try queue.read { db in
+            guard try db.tableExists("schemaCompat"),
+                  let row = try Row.fetchOne(db, sql: "SELECT minReaderLevel, setBy FROM schemaCompat WHERE id = 1")
+            else { return nil }
+            let known = Set(migrator.migrations)
+            let unknown = try migrator.appliedIdentifiers(db).filter { !known.contains($0) }.sorted()
+            return (row["minReaderLevel"], row["setBy"], unknown)
+        }
+        if let found, found.level > Migrations.readerLevel {
+            throw LibraryError.storeNewerThanHelper(
+                storeMinReaderLevel: found.level, setBy: found.setBy,
+                helperReaderLevel: Migrations.readerLevel, unknownMigrations: found.unknown
+            )
+        }
+    }
+
     /// Opens an existing library bundle at `url`, running any pending migrations.
+    ///
+    /// Throws `LibraryError.storeNewerThanHelper`, without modifying the
+    /// bundle, if a newer helper migrated it in a way this binary can't use.
+    /// Newer additive migrations are fine: GRDB skips migrations it doesn't
+    /// know, and this binary ignores the extra tables and columns.
     public static func open(url: URL) throws -> LibraryBundle {
         let fm = FileManager.default
 
@@ -75,6 +112,10 @@ public struct LibraryBundle: Sendable {
         guard fm.fileExists(atPath: dbURL.path) else {
             throw LibraryError.bundleNotFound(url)
         }
+
+        // Before anything writes to the bundle: a store migrated by a newer
+        // helper with a breaking change must be left exactly as it is.
+        try checkCompatibility(dbPath: dbURL.path)
 
         let thumbnailsURL = url.appendingPathComponent("thumbnails", isDirectory: true)
         try fm.createDirectory(at: thumbnailsURL, withIntermediateDirectories: true)

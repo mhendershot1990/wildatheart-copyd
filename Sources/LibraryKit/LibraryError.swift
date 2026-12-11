@@ -19,4 +19,12 @@ public enum LibraryError: Error, Equatable, Sendable {
 
     /// No folder, asset, or file exists with the given id.
     case notFound(id: String)
+
+    /// A newer helper migrated the store with a breaking change (its
+    /// `schemaCompat.minReaderLevel` is above this binary's reader level).
+    /// The store was not modified. `unknownMigrations` are the applied
+    /// migrations this binary doesn't know.
+    case storeNewerThanHelper(
+        storeMinReaderLevel: Int, setBy: String, helperReaderLevel: Int, unknownMigrations: [String]
+    )
 }
