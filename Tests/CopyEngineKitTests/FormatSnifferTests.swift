@@ -48,6 +48,8 @@ final class FormatSnifferTests: XCTestCase {
         XCTAssertEqual(FormatSniffer.sniff(header: bytes([[0x76, 0x2F, 0x31, 0x01]]), ext: "exr"), .exr)
         XCTAssertEqual(FormatSniffer.sniff(header: bytes(["SDPX"]), ext: "dpx"), .dpx)
         XCTAssertEqual(FormatSniffer.sniff(header: bytes(["ARRI", [0x78, 0x56, 0x34, 0x12]]), ext: "ari"), .arriraw)
+        XCTAssertEqual(FormatSniffer.sniff(header: bytes(["CDXA", [0x12, 0x34, 0x56, 0x78]]), ext: "arx"), .arriraw)
+        XCTAssertEqual(FormatSniffer.sniff(header: bytes(["CDXA"]), ext: "arx"), .unknown)
         XCTAssertEqual(FormatSniffer.sniff(header: bytes(["hello"]), ext: "txt"), .unknown)
         XCTAssertEqual(FormatSniffer.sniff(header: [], ext: "mov"), .unknown)
     }
