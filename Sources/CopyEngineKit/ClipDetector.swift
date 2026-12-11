@@ -72,6 +72,30 @@ public enum ClipDetector {
         try! NSRegularExpression(pattern: "^(.+)[._](\\d+)$")
     }()
 
+    /// Looser split for frame formats only: any non-digit character may
+    /// precede the trailing frame number, e.g. a render's
+    /// `C003C002_250110_R25P.[1183404-1183918]01183405.exr` (`]` before the
+    /// digits). The separator stays part of the grouping base.
+    private static let frameStemPattern: NSRegularExpression = {
+        // swiftlint:disable:next force_try
+        try! NSRegularExpression(pattern: "^(.*\\D)(\\d+)$")
+    }()
+
+    /// A `.[first-last]` (or `_[first-last]`) frame-range token at the end of
+    /// a base, stripped from the clip's display name.
+    private static let rangeTokenPattern: NSRegularExpression = {
+        // swiftlint:disable:next force_try
+        try! NSRegularExpression(pattern: "[._ -]?\\[\\d+-\\d+\\]$")
+    }()
+
+    /// Extensions of single-frame image formats that come in sequences. Only
+    /// these get the looser `frameStemPattern`: for video, audio or camera
+    /// stills (`C0001.MP4`, `DSC01234.JPG`) a bare trailing number is a clip
+    /// or photo counter, not a frame number.
+    private static let frameExtensions: Set<String> = [
+        "exr", "dpx", "cin", "ari", "arx", "dng", "tif", "tiff", "png", "tga",
+    ]
+
     public static func detect(files: [ScannedFile]) -> [DetectedClip] {
         var claimed = Set<String>()
         var clips: [DetectedClip] = []
@@ -166,7 +190,7 @@ public enum ClipDetector {
             let totalBytes = sortedMembers.reduce(Int64(0)) { $0 + $1.sizeBytes }
             clips.append(
                 DetectedClip(
-                    name: key.base,
+                    name: displayName(base: key.base),
                     clipType: .imageSequence,
                     directoryPath: key.directoryPath,
                     ext: key.ext,
@@ -182,19 +206,36 @@ public enum ClipDetector {
         return clips
     }
 
-    /// Splits a filename's extension-less stem into `(base, digits)` per the
-    /// `<base>.<digits>` / `<base>_<digits>` pattern, or `nil` if it doesn't
-    /// match (e.g. no trailing digit run, or no `.`/`_` separator before it).
+    /// Splits a filename's extension-less stem into `(base, digits)`: the
+    /// `<base>.<digits>` / `<base>_<digits>` pattern for any extension, and
+    /// for frame formats (`frameExtensions`) any non-digit character before
+    /// the trailing digit run. `nil` if there's no such split.
     private static func parseSequenceStem(fileName: String, ext: String) -> (base: String, digits: String)? {
         guard fileName.count > ext.count + 1 else { return nil }
         let stem = String(fileName.dropLast(ext.count + 1))
+        if let split = split(stem, sequenceStemPattern) { return split }
+        guard frameExtensions.contains(ext.lowercased()) else { return nil }
+        return split(stem, frameStemPattern)
+    }
+
+    private static func split(_ stem: String, _ pattern: NSRegularExpression) -> (base: String, digits: String)? {
         let range = NSRange(stem.startIndex..<stem.endIndex, in: stem)
-        guard let match = sequenceStemPattern.firstMatch(in: stem, range: range),
+        guard let match = pattern.firstMatch(in: stem, range: range),
               let baseRange = Range(match.range(at: 1), in: stem),
               let digitsRange = Range(match.range(at: 2), in: stem) else {
             return nil
         }
         return (String(stem[baseRange]), String(stem[digitsRange]))
+    }
+
+    /// The clip name for a grouping base: drops a trailing frame-range token
+    /// (`NAME.[1183404-1183918]` → `NAME`) and a trailing
+    /// separator (`shot-` → `shot`). Falls back to the base itself.
+    private static func displayName(base: String) -> String {
+        let range = NSRange(base.startIndex..<base.endIndex, in: base)
+        let stripped = rangeTokenPattern.stringByReplacingMatches(in: base, range: range, withTemplate: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
+        return stripped.isEmpty ? base : stripped
     }
 
     // MARK: - Shared path helpers

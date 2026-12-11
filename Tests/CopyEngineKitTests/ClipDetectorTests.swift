@@ -55,6 +55,50 @@ final class ClipDetectorTests: XCTestCase {
         XCTAssertEqual(clips[0].lastFrame, 5)
     }
 
+    // MARK: 2b. Frame number after a non-`.`/`_` separator (frame formats only)
+
+    func testRenderNamingWithBracketedRangeGroupsAsOneSequence() {
+        let frames = 1183404...1183418
+        let files = frames.map {
+            makeScannedFile(relativePath: "C003C002_250110_R25P/C003C002_250110_R25P.[1183404-1183918]0\($0).exr")
+        }
+
+        let clips = ClipDetector.detect(files: files)
+
+        XCTAssertEqual(clips.count, 1)
+        XCTAssertEqual(clips[0].clipType, .imageSequence)
+        XCTAssertEqual(clips[0].name, "C003C002_250110_R25P")
+        XCTAssertEqual(clips[0].ext, "exr")
+        XCTAssertEqual(clips[0].frameCount, 15)
+        XCTAssertEqual(clips[0].firstFrame, 1183404)
+        XCTAssertEqual(clips[0].lastFrame, 1183418)
+        XCTAssertEqual(
+            clips[0].memberRelativePaths.first,
+            "C003C002_250110_R25P/C003C002_250110_R25P.[1183404-1183918]01183404.exr"
+        )
+    }
+
+    func testDashSeparatedFramesGroupWithCleanName() {
+        let files = (1...4).map { makeScannedFile(relativePath: "seq/plate-000\($0).dpx") }
+        let clips = ClipDetector.detect(files: files)
+        XCTAssertEqual(clips.count, 1)
+        XCTAssertEqual(clips[0].name, "plate")
+        XCTAssertEqual(clips[0].frameCount, 4)
+    }
+
+    func testCameraClipAndPhotoCountersAreNotSequences() {
+        let files = (1...4).map { makeScannedFile(relativePath: "M4ROOT/CLIP/C000\($0).MP4", mediaKind: .video) }
+            + (1...4).map { makeScannedFile(relativePath: "DCIM/100MSDCF/DSC0123\($0).JPG") }
+            + (1...4).map { makeScannedFile(relativePath: "CLIPS/A001C00\($0).mov", mediaKind: .video) }
+        XCTAssertTrue(ClipDetector.detect(files: files).isEmpty)
+    }
+
+    func testDifferentSeparatorsDoNotMerge() {
+        let files = (1...3).map { makeScannedFile(relativePath: "seq/shot.000\($0).exr") }
+            + (1...3).map { makeScannedFile(relativePath: "seq/shot]000\($0).exr") }
+        XCTAssertEqual(ClipDetector.detect(files: files).count, 2)
+    }
+
     // MARK: 3. Broken range — contiguity not required
 
     func testBrokenRangeSequenceContiguityNotRequired() {
