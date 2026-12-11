@@ -1195,7 +1195,7 @@ public actor CopyEngine {
                     inFlight += 1
                     group.addTask {
                         // Per-file work blocks on disk I/O; keep it off the cooperative pool.
-                        await BlockingIO.run {
+                        await BlockingIO.run { [jobConfig, hashAlgorithms] in
                             switch jobMode {
                             case .verify:
                                 Self.runVerifyTask(

@@ -39,10 +39,11 @@ jobs:
       - name: Build
         run: swift build --build-tests
       - name: Test
-        run: swift test --skip-build
-        env:
-          # A one-thread cooperative pool: any code that blocks the pool deadlocks every time
-          # instead of only on small runners. Costs nothing measurable (same ~5 min locally).
-          LIBDISPATCH_COOPERATIVE_POOL_STRICT: "1"
+        # The test bundle runs on a one-thread cooperative pool, so code that blocks the pool
+        # deadlocks every time instead of only on small runners. Run it with xctest directly:
+        # the variable must not reach SwiftPM itself, which hangs under it (Swift 6.1).
+        run: |
+          LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 xcrun xctest \
+            "$(swift build --show-bin-path)/wah-copyPackageTests.xctest"
       - name: Release script syntax
         run: bash -n scripts/release/build-release.sh && bash -n scripts/ffprobe/build-ffprobe.sh
