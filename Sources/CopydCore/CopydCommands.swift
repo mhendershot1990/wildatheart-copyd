@@ -15,6 +15,7 @@ extension CopydServer {
             "pid": Int(ProcessInfo.processInfo.processIdentifier),
             "hashAlgorithms": HashAlgorithm.allCases.map(\.rawValue),
             "ffprobe": ffprobe?.executable.path ?? NSNull(),
+            "reportFormats": ReportFormat.allCases.map(\.rawValue),
         ]
     }
 
@@ -75,6 +76,7 @@ extension CopydServer {
         let preserveAttributes: AttributePreservation = try params.enumValue("preserveAttributes", default: .datesPerms)
         let filter = try Self.parseFilter(params.object("filter"))
         let eject = params.bool("ejectSourceWhenDone", default: false)
+        let reportFormats = try Self.reportFormats(params, key: "reports", fallback: [])
 
         // Copy plan (optional): loaded into the plan table, looked up per
         // directory during creation, then discarded.
@@ -104,6 +106,7 @@ extension CopydServer {
             )
         }.value
         try saveRef(jobId: jobId, params: params)
+        try reportStore.saveFormats(jobId: jobId, formats: reportFormats)
         var accepted = try await acceptedJSON(jobId: jobId)
         if let loadedPlan, let planSource {
             accepted["plan"] = try await planSummary(jobId: jobId, entries: loadedPlan.entries, unplanned: planSource.unplannedCount)
@@ -152,6 +155,7 @@ extension CopydServer {
             try OriginalJobPlan.wasPlanned(jobId: original.id, assetId: original.assetId, db: db)
         }
         let plan: CopyPlanSource? = planned ? OriginalJobPlan(dbPool: dbPool, jobId: original.id, mode: original.mode) : nil
+        let reportFormats = try Self.reportFormats(params, key: "reports", fallback: reportStore.formats(jobId: original.id))
         let engine = engine
         let label = params.optionalString("label") ?? original.label
         let jobId = try await Task.detached(priority: .userInitiated) {
@@ -171,6 +175,7 @@ extension CopydServer {
             )
         }.value
         try copyRef(from: original.id, to: jobId, params: params)
+        try reportStore.saveFormats(jobId: jobId, formats: reportFormats)
         let accepted = try await acceptedJSON(jobId: jobId)
         announceAccepted(accepted, jobId: jobId)
         if params.bool("start", default: true) {
@@ -306,6 +311,8 @@ extension CopydServer {
         object["destinations"] = destinations.map { d -> JSONObject in
             ["id": d.id, "rootPath": d.rootPath, "status": d.status.rawValue]
         }
+        let reports = reportStore.formats(jobId: jobId)
+        if !reports.isEmpty { object["reports"] = reports.map(\.rawValue) }
         return object
     }
 
