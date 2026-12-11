@@ -80,6 +80,30 @@ The helper exits on the `shutdown` command, when stdin closes (the launcher went
 away) or on SIGTERM/SIGINT. Before exiting it pauses every running or queued job
 so it can be resumed later.
 
+### Trying it from the terminal (`scripts/try/try-offload.py`)
+
+A stdlib-only Python driver for the release build (test tool T1 in
+wildatheart `dev-docs/12-local-test-plan.md`, Phase 2). Each command starts
+the helper with a persistent `--home` (default `$TMPDIR/wah-try/home`, or
+`WAH_TRY_HOME`), prints live progress and a summary, and shuts it down.
+
+```sh
+T=scripts/try/try-offload.py
+python3 $T scan /Volumes/A001
+python3 $T offload /Volumes/A001 --dest /tmp/a/A001 --dest /tmp/b/A001 --hash md5 --reports pdf,csv,ale
+python3 $T offload /Volumes/A001 --dest … --kill-after-bytes 1G    # crash mid-copy, then:
+python3 $T resume                                                   # resumes mid-file
+python3 $T offload /tmp/card --dest … --modify-source CLIP/x.mov    # source-changed test
+python3 $T verify <jobId>          # re-hash a job's copies;  verify <dest folder> checks its ascmhl/
+python3 $T report <jobId> --pdf --csv --ale [--next-to-mhl]
+python3 $T plan /Volumes/A001 -o plan.ndjson --skip '*.jpg' --route '*.wav=01_ORIGINALS/AUDIO' \
+        --default-folder 01_ORIGINALS/VIDEO && python3 $T offload /Volumes/A001 --dest … --plan plan.ndjson
+python3 $T jobs | status | job <id> | retry <id> | cancel <id> | probe <id>
+```
+
+Ctrl-C (or `kill`) pauses the job cleanly; `resume` continues it. `--raw FILE`
+keeps every protocol line; the helper's stderr goes to `<home>/../wah-copyd.stderr.log`.
+
 ## Releasing
 
 A release is a universal (arm64 + x86_64) `wah-copyd` plus the bundled LGPL
