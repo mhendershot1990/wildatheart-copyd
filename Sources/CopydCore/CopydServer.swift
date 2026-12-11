@@ -21,6 +21,7 @@ public actor CopydServer {
     public nonisolated let engine: CopyEngine
     nonisolated let refs: JobRefStore
     nonisolated let plans: PlanStore
+    nonisolated let reportStore: ReportStore
     nonisolated let spool: EventSpool
     nonisolated let out: LineWriter
     nonisolated let refCache = RefCache()
@@ -68,6 +69,7 @@ public actor CopydServer {
         self.out = out
         self.refs = try JobRefStore(dbPool: bundle.dbPool)
         self.plans = try PlanStore(dbPool: bundle.dbPool)
+        self.reportStore = try ReportStore(dbPool: bundle.dbPool)
         self.spool = EventSpool(directory: home.spool)
         self.onShutdown = onShutdown
     }
@@ -183,6 +185,7 @@ public actor CopydServer {
         case "job": return try await job(params)
         case "transferLog": return try await transferLog(params)
         case "probe": return try await probe(params)
+        case "report": return try await report(params)
         case "shutdown":
             Task { await self.shutdown(reason: "requested") }
             return ["shuttingDown": true]

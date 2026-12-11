@@ -10,6 +10,7 @@ import LibraryKit
 /// | `.fileFinished` | `fileFinished` | `file.failed` when not successful |
 /// | `.jobState` (running/paused/suspended/cancelled/scheduled) | `jobState` | `job.state` |
 /// | `.jobState` (completed/failed) | `jobState`, then `jobCompleted` once the transfer log is written | `job.completed` (with `transferLogPath`) |
+/// | (after the probe, if `startJob` asked for `reports`) | `reportsReady` | — |
 extension CopydServer {
     nonisolated func handleEngineEvent(_ event: EngineEvent) {
         switch event {
@@ -91,6 +92,10 @@ extension CopydServer {
                 out.send(["event": "internalError", "message": "metadata probe failed for \(jobId): \(error)"])
             }
         }
+
+        // Reports the job asked for (`startJob` `reports`), after the probe
+        // so they include clip metadata.
+        await writeAutomaticReports(jobId: jobId)
     }
 
     /// Runs the metadata probe for a job, then announces the file

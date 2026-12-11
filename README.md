@@ -73,10 +73,62 @@ The home folder holds:
 - `copyd.offloadlib/`: the SQLite library (queue, tasks, hashes, job refs)
 - `transfer-logs/<jobId>.ndjson`
 - `manifests/<scanId>.ndjson`
+- `metadata/<jobId>.ndjson`
+- `reports/<jobId>/` (PDF, CSV, ALE)
 
 The helper exits on the `shutdown` command, when stdin closes (the launcher went
 away) or on SIGTERM/SIGINT. Before exiting it pauses every running or queued job
 so it can be resumed later.
+
+## Releasing
+
+A release is a universal (arm64 + x86_64) `wah-copyd` plus the bundled LGPL
+ffprobe (`scripts/ffprobe`), packaged for the launcher:
+
+| Asset | Contents |
+|---|---|
+| `wah-copyd-<version>.zip` | `bin/wah-copyd`, `bin/ffprobe`, `licenses/` (LGPL text, FFmpeg notice, source offer, `build-ffprobe.sh`, GRDB and xxHash licences), `release.json` |
+| `wah-copyd-<version>.zip.sha256` | `<hex>  <name>` |
+| `release.json` | `{"min_server_api": "1.0", "version", "protocol": "wah-copyd/1", "ffmpeg", "commit", "signed"}` |
+| `ffmpeg-<x.y.z>.tar.xz` | the unmodified FFmpeg source ffprobe was built from (LGPL 2.1 §6) |
+
+This is the shape `wah-server software sync` reads (one `.zip`, its
+`.zip.sha256`, optional `release.json`).
+
+**Build locally** (bash 3.2 is fine; output in `.build/dist/`):
+
+```sh
+scripts/release/build-release.sh 0.2.0          # or no argument on a v* tag
+CODESIGN_IDENTITY="Developer ID Application: …" scripts/release/build-release.sh 0.2.0
+```
+
+The version must equal `CopydVersion.current` (what `wah-copyd --version`
+reports); the script fails otherwise. ffprobe is reused from `.build/ffprobe`
+when it was built for the pinned FFmpeg version, otherwise
+`scripts/ffprobe/build-ffprobe.sh` runs (a few minutes). Without
+`CODESIGN_IDENTITY` the binaries are unsigned, with a warning. With it they
+are signed with the hardened runtime, and the zip is notarized when
+`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` are set too.
+
+**Cut a release** (maintainer only; Claude does this only when asked):
+
+1. In a PR, bump `CopydVersion.current` in `Sources/CopydCore/EventSpool.swift`. Merge it.
+2. Tag the merge commit on the default branch and push the tag:
+   `git tag -a v0.2.0 -m "wah-copyd 0.2.0" && git push origin v0.2.0`.
+3. `.github/workflows/release.yml` checks the tag is on the default branch,
+   runs the tests, builds with the script (signing and notarizing only if
+   the secrets below exist) and creates a **draft** GitHub Release with the
+   four assets.
+4. Check the draft, then publish it. Drafts are invisible to the launcher
+   build and to `software sync`.
+
+Repository secrets (all optional; same names as the launcher):
+`MAC_CERT_P12_BASE64` + `MAC_CERT_PASSWORD` (Developer ID Application
+certificate, base64 `.p12`) for signing, and `APPLE_ID`,
+`APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for notarization.
+
+CI (`.github/workflows/ci.yml`) runs `swift build` and `swift test` on every
+PR and on pushes to the default branch.
 
 ## Protocol (`wah-copyd/1`)
 
@@ -98,13 +150,13 @@ Requests are handled concurrently, so match responses to requests by `id`.
 
 | cmd | params | result |
 |---|---|---|
-| `hello` | none | protocol, version, home, spool, pid, supported hash algorithms |
+| `hello` | none | protocol, version, home, spool, pid, supported hash algorithms, `reportFormats` |
 | `status` | none | queue order, active jobs, number of spool files waiting |
 | `scan` | `source`, `filter?` | summary: `fileCount`, `totalBytes`, `clipCount`, `vendor`, `reelName`, `isCameraCard`, `kinds`, `manifestPath`. The file list stays in the NDJSON manifest; it never goes over the pipe. |
-| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `externalRef?`, `metadata?`, `start?` (default true) | job detail, including destination ids |
+| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `externalRef?`, `metadata?`, `reports?` (`["pdf", "csv", "ale"]`, default none; see "Reports"), `start?` (default true) | job detail, including destination ids |
 | `pause`, `resume`, `cancel` | `jobId` | job detail |
 | `retry` | `jobId` (a paused, suspended or failed job) | job detail. Only failed and unfinished files run again. |
-| `rerun` | `jobId`, `label?`, `externalRef?`, `start?` | new job with the original job's settings, including its plan targets |
+| `rerun` | `jobId`, `label?`, `externalRef?`, `reports?`, `start?` | new job with the original job's settings, including its plan targets and `reports` |
 | `verify` | `jobId` | new job that re-hashes every verified copy the earlier job made |
 | `mhlVerify` | `manifestPath`, `label?` | new job that checks a folder against its ASC-MHL history or an MHL v1 file |
 | `moveJob` | `jobId`, `direction` (`up`, `down`) | queue order |
@@ -112,6 +164,7 @@ Requests are handled concurrently, so match responses to requests by `id`.
 | `job` | `jobId` | job detail |
 | `transferLog` | `jobId` | rewrites the transfer log and returns `transferLogPath` |
 | `probe` | `jobId` | re-probes a finished job's media and returns `metadataPath` plus counts by status |
+| `report` | `jobId`, `formats?` (default all: `pdf`, `csv`, `ale`), `outputDir?` (default `<home>/reports/<jobId>`), `targetBase?` (one target folder only), `nextToMHL?` (default false) | renders reports for a finished job: `{jobId, reports: [...], metadataRecords}` (same shape as `reportsReady`). `invalid_state` while the job is running or queued. |
 | `shutdown` | none | pauses jobs, then exits |
 
 `externalRef` is the client's id for the job (for wildatheart, the server's
@@ -129,6 +182,7 @@ that job.
 | `fileFinished` | a file finished a copy and verify attempt. Includes source hashes and each destination's result. On failure it includes `failureKind`: `source_changed`, `source_read_error`, `source_manifest_mismatch`, `source_open_error`, `destination` or `paranoid_mismatch`. `resumedFromOffset` is set if the file continued from a checkpoint, and `notes` explains a rejected checkpoint. |
 | `jobCompleted` | a completed or failed job's transfer log is written (`transferLogPath`) |
 | `metadataReady` | clip metadata for a finished offload/index job is written (`metadataPath`, `counts`) |
+| `reportsReady` | reports were written, by the `report` command (`trigger: "command"`) or automatically after `metadataReady` for a job started with `reports` (`trigger: "jobCompleted"`). Lists every file written; see "Reports". Not spooled. |
 | `memoryPressure` | the buffer budget shrank or recovered (`level`: `normal`, `warning`, `critical`) |
 | `volumeRemoved` | a running job's volume unmounted; the job is suspended |
 | `autoResumed` | a suspended job's volumes are all back; the job was resumed |
@@ -201,6 +255,55 @@ file and passes `planPath` to `startJob`:
 - Transfer-log lines carry `target`.
 - Each target folder gets its own ASC-MHL history (`<targetFolder>/ascmhl`),
   with paths relative to that folder.
+
+### Reports (PDF, CSV, ALE)
+
+The offload reports of the old GUI, rendered headlessly from the library for
+one job:
+
+- **PDF** offload report (US Letter, landscape): summary (job, card, timing
+  and throughput, totals, checksums, verify mode, metadata coverage, each
+  destination with its verified/failed counts and ASC-MHL generations), then
+  failures (first 200), clips & media (one row per clip or loose video/audio
+  file with codec, resolution, fps, duration, start TC, reel and copy status;
+  first 2,500), folders (first 1,000) and, **only for jobs of up to 2,000
+  files**, every file with its xxh64 and per-destination state. Bigger jobs are
+  summarised per clip and per folder; the page says what was left out.
+- **CSV**: every file — target path, card path, size, state, failure kind and
+  error, clip, probed metadata, one column per hash algorithm, verified copies,
+  then `state@<root>` / `xxh64@<root>` per destination.
+- **ALE** (Avid): one row per clip or loose video/audio file — Name, Tape
+  (probed reel, else the card's), Start, End, Duration, Source File (target
+  path), Codec, Resolution, Frame Rate, Camera, Files, Copy Status. Durations
+  are left blank when the frame rate is unknown.
+
+Clip metadata comes from the job's `wah-metadata/1` file (imported into the
+library when a report is made; a clip's record applies to all its files).
+Rows are read in pages of 500 (by target folder, then path) or aggregated by
+SQLite, so memory doesn't depend on job size.
+
+**Where they go:**
+- `report` writes to `outputDir` (default `<home>/reports/<jobId>/`).
+- `startJob` with `reports: [...]`: when the job completes or fails (after the
+  metadata probe), the job's reports go to `<home>/reports/<jobId>/`, and each
+  target folder's report goes **inside the `ascmhl/` folder** of every
+  destination that completed with an ASC-MHL history there
+  (`<root>[/<targetFolder>]/ascmhl/`). Inside `ascmhl/` they are never picked
+  up by a later scan, copy or verify of that folder, and ASC-MHL tools only
+  read the `.mhl` and chain files. `report` with `nextToMHL: true` does the
+  same.
+
+Files are named `<label>_<first 8 of jobId>_report.{pdf,csv,ale}` and written
+to a temp name, then renamed, so a reader never sees half a report. Each entry
+in `reports`:
+
+```jsonc
+{"format": "pdf", "path": "/…/ascmhl/A001_3f2a9c1d_report.pdf", "sha256": "…", "bytes": 48213,
+ "scope": "job|folder", "targetBase"?: "Footage/D03/A/A001", "destinationId"?: "…"}
+```
+
+A destination that can't be written is listed in `errors` and doesn't stop
+the others.
 
 ### Clip metadata (`wah-metadata/1`)
 
