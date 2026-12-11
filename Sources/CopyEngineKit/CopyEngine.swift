@@ -1194,19 +1194,22 @@ public actor CopyEngine {
                     guard !flag.isSet(), let task = iterator.next() else { return }
                     inFlight += 1
                     group.addTask {
-                        switch jobMode {
-                        case .verify:
-                            Self.runVerifyTask(
-                                task, dbPool: dbPool, config: jobConfig, hashAlgorithms: hashAlgorithms, tracker: tracker
-                            )
-                        case .mhlVerify:
-                            Self.runMHLVerifyTask(task, dbPool: dbPool, config: jobConfig, tracker: tracker)
-                        case .offload, .index:
-                            Self.runTask(
-                                task, destinations: destinations, dbPool: dbPool, config: jobConfig,
-                                hashAlgorithms: hashAlgorithms, verifyMode: verifyMode,
-                                preserveAttributes: preserveAttributes, cardManifest: cardManifest, tracker: tracker
-                            )
+                        // Per-file work blocks on disk I/O; keep it off the cooperative pool.
+                        await BlockingIO.run { [jobConfig, hashAlgorithms] in
+                            switch jobMode {
+                            case .verify:
+                                Self.runVerifyTask(
+                                    task, dbPool: dbPool, config: jobConfig, hashAlgorithms: hashAlgorithms, tracker: tracker
+                                )
+                            case .mhlVerify:
+                                Self.runMHLVerifyTask(task, dbPool: dbPool, config: jobConfig, tracker: tracker)
+                            case .offload, .index:
+                                Self.runTask(
+                                    task, destinations: destinations, dbPool: dbPool, config: jobConfig,
+                                    hashAlgorithms: hashAlgorithms, verifyMode: verifyMode,
+                                    preserveAttributes: preserveAttributes, cardManifest: cardManifest, tracker: tracker
+                                )
+                            }
                         }
                     }
                 }

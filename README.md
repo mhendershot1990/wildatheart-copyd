@@ -80,6 +80,56 @@ The helper exits on the `shutdown` command, when stdin closes (the launcher went
 away) or on SIGTERM/SIGINT. Before exiting it pauses every running or queued job
 so it can be resumed later.
 
+## Releasing
+
+A release is a universal (arm64 + x86_64) `wah-copyd` plus the bundled LGPL
+ffprobe (`scripts/ffprobe`), packaged for the launcher:
+
+| Asset | Contents |
+|---|---|
+| `wah-copyd-<version>.zip` | `bin/wah-copyd`, `bin/ffprobe`, `licenses/` (LGPL text, FFmpeg notice, source offer, `build-ffprobe.sh`, GRDB and xxHash licences), `release.json` |
+| `wah-copyd-<version>.zip.sha256` | `<hex>  <name>` |
+| `release.json` | `{"min_server_api": "1.0", "version", "protocol": "wah-copyd/1", "ffmpeg", "commit", "signed"}` |
+| `ffmpeg-<x.y.z>.tar.xz` | the unmodified FFmpeg source ffprobe was built from (LGPL 2.1 §6) |
+
+This is the shape `wah-server software sync` reads (one `.zip`, its
+`.zip.sha256`, optional `release.json`).
+
+**Build locally** (bash 3.2 is fine; output in `.build/dist/`):
+
+```sh
+scripts/release/build-release.sh 0.2.0          # or no argument on a v* tag
+CODESIGN_IDENTITY="Developer ID Application: …" scripts/release/build-release.sh 0.2.0
+```
+
+The version must equal `CopydVersion.current` (what `wah-copyd --version`
+reports); the script fails otherwise. ffprobe is reused from `.build/ffprobe`
+when it was built for the pinned FFmpeg version, otherwise
+`scripts/ffprobe/build-ffprobe.sh` runs (a few minutes). Without
+`CODESIGN_IDENTITY` the binaries are unsigned, with a warning. With it they
+are signed with the hardened runtime, and the zip is notarized when
+`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` are set too.
+
+**Cut a release** (maintainer only; Claude does this only when asked):
+
+1. In a PR, bump `CopydVersion.current` in `Sources/CopydCore/EventSpool.swift`. Merge it.
+2. Tag the merge commit on the default branch and push the tag:
+   `git tag -a v0.2.0 -m "wah-copyd 0.2.0" && git push origin v0.2.0`.
+3. `.github/workflows/release.yml` checks the tag is on the default branch,
+   runs the tests, builds with the script (signing and notarizing only if
+   the secrets below exist) and creates a **draft** GitHub Release with the
+   four assets.
+4. Check the draft, then publish it. Drafts are invisible to the launcher
+   build and to `software sync`.
+
+Repository secrets (all optional; same names as the launcher):
+`MAC_CERT_P12_BASE64` + `MAC_CERT_PASSWORD` (Developer ID Application
+certificate, base64 `.p12`) for signing, and `APPLE_ID`,
+`APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for notarization.
+
+CI (`.github/workflows/ci.yml`) runs `swift build` and `swift test` on every
+PR and on pushes to the default branch.
+
 ## Protocol (`wah-copyd/1`)
 
 One JSON object per line, in both directions.
