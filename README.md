@@ -339,7 +339,7 @@ job. The launcher uploads it to the server's
 already be ejected):
 - every video and audio file
 - a RED clip once: its first `.R3D` segment, recorded with the segment count
-- an image sequence once: its first frame, recorded with the frame range
+- an image sequence once: its first frame, recorded with the frame range (no frame rate: a single frame has none, and ffprobe would report its 25 fps default)
 - standalone stills, but only their image header (no ffprobe run per photo)
 
 At most 2 ffprobe processes run at a time, each with a 30 s timeout.
@@ -434,9 +434,12 @@ the first build that includes it.
 
 ## ASC-MHL note
 
-Every completed offload job writes an [ASC-MHL](https://github.com/ascmitc/mhl)
+Every finished offload job (completed or failed) writes an [ASC-MHL](https://github.com/ascmitc/mhl)
 generation manifest (`ascmhl/NNNN_<dest>_<timestamp>.mhl`) to each destination
-root, listing every copied file's relative path, size, xxh64 hash, and hash date —
+root, listing every file verified there with its relative path, size, hashes and
+hash date. When some files failed, the destination stays `failed` but still gets
+a generation for the files that did verify (none if nothing verified); a retry
+that verifies the rest writes the next generation with every file —
 the generation-file structure (element names, attributes, filename convention) was
 checked against a real example from the ascmhl project and matches. The
 **chain file** that links generations together (`ascmhl/ascmhl_chain.xml`) is a
@@ -456,7 +459,7 @@ final milestone):
   compute xxh3, MD5, SHA-1, SHA-256, and/or C4 per file; `.standard` verify
   checks every destination against the in-memory source hash, `.paranoid` also
   re-reads the source from disk afterward to catch it having changed mid-copy.
-- **ASC-MHL v2 manifests** at every completed destination, plus a legacy MHL v1
+- **ASC-MHL v2 manifests** at every destination (for the files verified there), plus a legacy MHL v1
   export, plus **"Verify MHL…"** — checking files on disk against an external
   ASC-MHL folder or `.mhl` file, with no dependency on this library's own
   records.

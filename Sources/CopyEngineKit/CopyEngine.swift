@@ -1334,14 +1334,19 @@ public actor CopyEngine {
 
             let finishedJob = try? await dbPool.read { db in try CopyJobRecord.fetchOne(db, key: jobId) }
             if let finishedJob, finishedJob.mode == .offload {
-                let completedDestinations = (try? await dbPool.read { db in
+                // wah-copyd: every settled destination, `.failed` ones too —
+                // the manifest is the proof of the copies that DID verify and
+                // must not be lost because another file failed. Each one lists
+                // only that destination's verified files.
+                let settledDestinations = (try? await dbPool.read { db in
                     try CopyDestinationRecord
                         .filter(Column("jobId") == jobId)
-                        .filter(Column("status") == DestinationStatus.completed.rawValue)
+                        .filter([DestinationStatus.completed.rawValue, DestinationStatus.failed.rawValue]
+                            .contains(Column("status")))
                         .fetchAll(db)
                 }) ?? []
                 await Self.writeMHLManifests(
-                    jobId: jobId, destinations: completedDestinations, operatorName: jobConfig.operatorName, dbPool: dbPool
+                    jobId: jobId, destinations: settledDestinations, operatorName: jobConfig.operatorName, dbPool: dbPool
                 )
             }
         }
@@ -1357,16 +1362,21 @@ public actor CopyEngine {
 
     // MARK: - ASC-MHL manifest writing
 
-    /// Best-effort ASC-MHL generation manifest write, once per `.completed`
-    /// destination, for a job that just finished the run (`.completed` OR
-    /// `.failed`) in offload mode — V2-M5 widens this from "only a wholly
-    /// `.completed` job" to "every destination that itself came through clean,
-    /// even inside an otherwise-`.failed` job", per per-destination independence.
+    /// Best-effort ASC-MHL generation manifest write, once per settled
+    /// destination (`.completed` or `.failed`), for a job that just finished
+    /// the run (`.completed` OR `.failed`) in offload mode. wah-copyd widens
+    /// V2-M5's "every destination that itself came through clean" to every
+    /// destination with at least one verified file: the generation is the
+    /// proof of the good copies and must not be lost because some other file
+    /// failed. The destination (and job) status stays `.failed`.
     /// Each destination's manifest is built from ONLY that destination's own
     /// verified `copyTaskDestination` rows (never a job-wide `doneTasks` list),
-    /// so a destination that partially failed — and so was never passed in here
-    /// in the first place, since only `.completed` destinations are — never gets
-    /// a manifest entry for a file it doesn't actually have.
+    /// so a generation never lists a file that destination doesn't actually
+    /// have verified — as in ASC-MHL, a generation records exactly the hashes
+    /// created or verified in it. A `.failed` destination with no verified
+    /// file gets no generation at all. When a retry later verifies the rest,
+    /// the next generation lists them all (`action="verified"` for paths an
+    /// earlier generation already recorded).
     ///
     /// A write failure at a given root must not flip that destination — or the
     /// job — back out of whatever it already settled on (the copy already
@@ -1417,6 +1427,9 @@ public actor CopyEngine {
                         ORDER BY t.targetBase
                         """, arguments: [destination.id, TaskDestinationState.verified.rawValue])
                 }
+                // An empty generation only for a clean destination (e.g. a
+                // job with nothing to copy), never for a failed one.
+                if bases.isEmpty, destination.status != .completed { continue }
                 for base in bases.isEmpty ? [nil] : bases {
                     let manifestRoot = base.map { URL(fileURLWithPath: destination.rootPath).appendingPathComponent($0) }
                         ?? URL(fileURLWithPath: destination.rootPath)

@@ -298,6 +298,33 @@ final class ReportTests: XCTestCase {
 
     // MARK: - Units
 
+    func testALEHeadingUsesTheItemsFrameRateAndHeight() {
+        var heading = ALEHeading()
+        heading.add(fps: "25", height: 2160)
+        heading.add(fps: "23.976", height: 1080)
+        heading.add(fps: "23.976", height: 1080)
+        heading.add(fps: nil, height: nil)  // audio: no vote
+        XCTAssertEqual(heading.fps, "23.976")
+        XCTAssertEqual(heading.videoFormat, "1080")
+
+        var tie = ALEHeading()
+        tie.add(fps: "25", height: 576)
+        tie.add(fps: "29.97", height: 486)
+        XCTAssertEqual(tie.fps, "25", "a tie goes to the first item in report order")
+        XCTAssertEqual(tie.videoFormat, "PAL")
+
+        var uhd = ALEHeading()
+        uhd.add(fps: "24", height: 2160)
+        XCTAssertEqual(uhd.videoFormat, "CUSTOM")
+        uhd.add(fps: nil, height: 720)
+        uhd.add(fps: nil, height: 720)
+        XCTAssertEqual(uhd.videoFormat, "720")
+
+        let unknown = ALEHeading()
+        XCTAssertEqual(unknown.fps, ALEHeading.defaultFPS)
+        XCTAssertEqual(unknown.videoFormat, ALEHeading.defaultVideoFormat)
+    }
+
     func testFileNamesAndTimecodes() {
         XCTAssertEqual(JobReports.fileName(label: "A001", jobId: "12345678-abcd", format: .pdf), "A001_12345678_report.pdf")
         XCTAssertEqual(JobReports.fileName(label: "../x/y", jobId: "abcdefgh", format: .csv), "_._x_y_abcdefgh_report.csv")
