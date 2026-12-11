@@ -163,7 +163,14 @@ public struct MetadataProbe: Sendable {
             switch ffprobe.probe(item.probeURL) {
             case let .success(probed):
                 fields = probed
-                source = probed.isEmpty ? nil : "wah_probe"
+                if item.sequence != nil {
+                    // One frame of a sequence has no frame rate: ffprobe's
+                    // image demuxers report their 25 fps default. Sidecars
+                    // below may still supply the real rate.
+                    fields.fps = nil
+                    fields.durationSeconds = nil
+                }
+                source = fields.isEmpty ? nil : "wah_probe"
             case .failure(.timedOut):
                 error = "ffprobe timed out"
             case let .failure(.failed(message)):

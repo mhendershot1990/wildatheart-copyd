@@ -339,7 +339,7 @@ job. The launcher uploads it to the server's
 already be ejected):
 - every video and audio file
 - a RED clip once: its first `.R3D` segment, recorded with the segment count
-- an image sequence once: its first frame, recorded with the frame range
+- an image sequence once: its first frame, recorded with the frame range (no frame rate: a single frame has none, and ffprobe would report its 25 fps default)
 - standalone stills, but only their image header (no ffprobe run per photo)
 
 At most 2 ffprobe processes run at a time, each with a 30 s timeout.

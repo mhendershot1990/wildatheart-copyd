@@ -133,6 +133,43 @@ final class ProbeTests: XCTestCase {
         }
     }
 
+    /// A frame sequence is probed once, on its first frame; ffprobe's image
+    /// demuxer reports a default 25 fps for it, which must not be recorded.
+    func testImageSequenceGetsNoInventedFrameRate() async throws {
+        guard let ffprobe = builtFFprobe else { throw XCTSkip("needs scripts/ffprobe/build-ffprobe.sh") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("probe-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let seq = root.appendingPathComponent("card/SEQ", isDirectory: true)
+        try FileManager.default.createDirectory(at: seq, withIntermediateDirectories: true)
+        for frame in 1...3 {
+            try Self.png(width: 8, height: 6, to: seq.appendingPathComponent("plate.[1-3]000\(frame).png"))
+        }
+
+        let collector = LineCollector()
+        let server = try CopydServer.open(
+            home: CopydHome(root: root.appendingPathComponent("home")), out: collector.writer, ffprobe: ffprobe
+        )
+        try await server.startup(watchVolumes: false)
+        let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": root.appendingPathComponent("card").path, "destinations": [root.appendingPathComponent("nas").path],
+            "label": "SEQ",
+        ])
+        XCTAssertTrue(started.ok, "\(started)")
+        let ready = try await collector.waitFor { $0["event"] as? String == "metadataReady" }
+        let records = try String(contentsOfFile: try XCTUnwrap(ready["metadataPath"] as? String), encoding: .utf8)
+            .split(separator: "\n").map { try JSONLine.decode(String($0)) }.filter { $0["path"] != nil }
+
+        XCTAssertEqual(records.count, 1, "one record for the whole sequence")
+        let record = try XCTUnwrap(records.first)
+        XCTAssertEqual(record["clip"] as? String, "plate")
+        XCTAssertEqual((record["sequence"] as? JSONObject)?["frames"] as? Int, 3)
+        let fields = try XCTUnwrap(record["fields"] as? JSONObject)
+        XCTAssertEqual(fields["width"] as? Int, 8)
+        XCTAssertEqual(fields["durationFrames"] as? Int, 3)
+        XCTAssertNil(fields["fps"], "no frame rate from a single frame")
+        XCTAssertNil(fields["durationSeconds"])
+    }
+
     // MARK: - Fixtures
 
     static let rmdXML = """
