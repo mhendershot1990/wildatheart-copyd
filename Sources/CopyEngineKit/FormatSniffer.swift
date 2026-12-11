@@ -14,7 +14,7 @@ public enum FileFormat: String, Sendable, Codable, CaseIterable {
     case quicktime      // .mov and other "qt  "-brand / atom-structured files
     case mp4            // ISO-BMFF with an MP4 brand (XAVC S, H.264/H.265 cameras)
     case mxf            // SMPTE MXF (XAVC, X-OCN, XF-AVC, ARRI MXF)
-    case arriraw        // ARRIRAW .ari frame
+    case arriraw        // ARRIRAW .ari / ARRIRAW HDE .arx frame
     case wav            // RIFF/RF64/BW64 WAVE (incl. BWF)
     case aiff
     case mp3
@@ -72,6 +72,9 @@ public enum FormatSniffer {
         }
         // ARRIRAW frames begin with the ASCII magic "ARRI" followed by 0x12345678 (little-endian).
         if ascii(h, 0, 4) == "ARRI" { return .arriraw }
+        // ARRIRAW HDE (.arx) frames begin with "CDXA" followed by
+        // 0x12345678 stored big-endian (checked against real camera-original .arx files).
+        if ascii(h, 0, 4) == "CDXA", h.count >= 8, Array(h[4..<8]) == [0x12, 0x34, 0x56, 0x78] { return .arriraw }
         return .unknown
     }
 
