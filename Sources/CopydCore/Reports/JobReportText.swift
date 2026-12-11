@@ -93,9 +93,10 @@ enum JobReportCSV {
 /// file), streamed from a cursor. Tab-delimited `Heading` / `Column` /
 /// `Data` sections.
 ///
-/// - `FPS` (heading) and per-row durations come from the probed metadata;
-///   when a frame rate is unknown the duration/end cells stay blank rather
-///   than assuming one.
+/// - `FPS` and `VIDEO_FORMAT` (heading) come from the items' probed metadata
+///   (see `ALEHeading` for what happens when they disagree or are unknown).
+///   Per-row durations use each item's own frame rate; when it is unknown
+///   the duration/end cells stay blank rather than assuming one.
 /// - `Tape` is the probed reel name, else the card's reel, else the job label.
 /// - `Source File` is the path under the destination root (the target path
 ///   for planned jobs), `End` is exclusive (Start + Duration, non-drop
@@ -107,30 +108,18 @@ enum JobReportALE {
     ]
 
     static func write(source: JobReportSource, summary: ReportSummary, to url: URL) throws {
-        // Heading values from the first item that has them (bounded scan).
-        var headingFPS: Double?
-        var headingHeight: Int?
-        try source.forEachMediaItem(limit: 200) { item in
-            if headingFPS == nil { headingFPS = item.metadata?.fpsValue }
-            if headingHeight == nil { headingHeight = item.metadata?.height }
-        }
-        let videoFormat: String
-        switch headingHeight {
-        case 720?: videoFormat = "720"
-        case 486?: videoFormat = "NTSC"
-        case 576?: videoFormat = "PAL"
-        case nil, 1080?: videoFormat = "1080"
-        default: videoFormat = "CUSTOM"
-        }
+        // One pass over the items (clips + loose media, not files) for the heading.
+        var heading = ALEHeading()
+        try source.forEachMediaItem { item in heading.add(item.metadata) }
         let defaultTape = summary.asset?.reelName ?? summary.job.label
 
         try TextSink.writing(to: url) { sink in
             try sink.write("""
                 Heading
                 FIELD_DELIM\tTABS
-                VIDEO_FORMAT\t\(videoFormat)
+                VIDEO_FORMAT\t\(heading.videoFormat)
                 AUDIO_FORMAT\t48khz
-                FPS\t\(headingFPS.map(ReportFormatting.fps) ?? "")
+                FPS\t\(heading.fps)
 
                 Column
                 \(columns.joined(separator: "\t"))
@@ -166,5 +155,65 @@ enum JobReportALE {
     private static func clean(_ cell: String) -> String {
         cell.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
+    }
+}
+
+/// The ALE `Heading`'s `FPS` and `VIDEO_FORMAT`, which apply to the whole
+/// file, chosen from the items' probed metadata:
+///
+/// - Every item with a known frame rate / picture height votes; the value
+///   most items share wins. A tie goes to the value seen first (report
+///   order: target folder, then path), so the result is deterministic.
+///   Items that disagree keep their own rate in the row's `Frame Rate`
+///   column and their own durations, so nothing per clip is lost.
+/// - No item with a frame rate (ARRIRAW/EXR frames, audio-only cards):
+///   `FPS` is `24`, the film default, because Avid and Resolve expect the
+///   field filled; no duration in the file is computed from it.
+/// - No item with a picture height (audio only): `VIDEO_FORMAT` is `1080`.
+///   Heights other than 480/486 (NTSC), 576 (PAL), 720 and 1080 are `CUSTOM`.
+struct ALEHeading {
+    static let defaultFPS = "24"
+    static let defaultVideoFormat = "1080"
+
+    private var fpsVotes: [String: Int] = [:]
+    private var fpsOrder: [String] = []
+    private var heightVotes: [Int: Int] = [:]
+    private var heightOrder: [Int] = []
+
+    mutating func add(_ metadata: ReportMetadata?) {
+        add(fps: metadata?.fpsText, height: metadata?.height)
+    }
+
+    mutating func add(fps: String?, height: Int?) {
+        if let fps {
+            if fpsVotes[fps] == nil { fpsOrder.append(fps) }
+            fpsVotes[fps, default: 0] += 1
+        }
+        if let height, height > 0 {
+            if heightVotes[height] == nil { heightOrder.append(height) }
+            heightVotes[height, default: 0] += 1
+        }
+    }
+
+    var fps: String { Self.winner(fpsOrder, fpsVotes) ?? Self.defaultFPS }
+
+    var videoFormat: String {
+        switch Self.winner(heightOrder, heightVotes) {
+        case nil: return Self.defaultVideoFormat
+        case 480?, 486?: return "NTSC"
+        case 576?: return "PAL"
+        case 720?: return "720"
+        case 1080?: return "1080"
+        default: return "CUSTOM"
+        }
+    }
+
+    /// Most votes; on a tie the first seen wins (strict `>`).
+    private static func winner<T: Hashable>(_ order: [T], _ votes: [T: Int]) -> T? {
+        var best: T?
+        for value in order where best == nil || votes[value, default: 0] > votes[best!, default: 0] {
+            best = value
+        }
+        return best
     }
 }
