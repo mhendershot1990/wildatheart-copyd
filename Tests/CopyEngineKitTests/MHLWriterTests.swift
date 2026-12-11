@@ -278,7 +278,8 @@ final class MHLWriterTests: XCTestCase {
     /// once ALL its destinations verify) — but `dest1`, which never had
     /// anything go wrong, still settles `copyDestination.status == .completed`
     /// and gets its own MHL manifest, even though the job as a whole lands on
-    /// `.failed`. `dest2` never verified everything, so it gets no manifest.
+    /// `.failed`. `dest2` never verified everything: it stays `.failed`, and
+    /// (wah-copyd) its manifest lists only the files it did verify.
     func testFailedJobStillWritesMHLAtWhicheverDestinationCameThroughClean() async throws {
         let sourceParent = try makeTempDir()
         let layout = try FixtureCard.make(in: sourceParent)
@@ -325,13 +326,15 @@ final class MHLWriterTests: XCTestCase {
             ascmhlFiles(under: dest1, extension: "mhl").isEmpty,
             "the destination that came through clean must still get an MHL manifest, even inside a `.failed` job"
         )
-        XCTAssertTrue(
-            ascmhlFiles(under: dest2, extension: "mhl").isEmpty,
-            "no MHL manifest may be written for a destination that never fully verified"
-        )
-        XCTAssertFalse(
-            FileManager.default.fileExists(atPath: dest2.appendingPathComponent("ascmhl").path),
-            "no ascmhl folder at all may be created for a destination that never fully verified"
+        // wah-copyd: `dest2` stays `.failed` but still gets a generation for
+        // the files it DID verify — every file except the corrupted one.
+        let dest2Generation = try MHLReader.readLatestGeneration(ascmhlFolder: dest2.appendingPathComponent("ascmhl"))
+        let dest1Generation = try MHLReader.readLatestGeneration(ascmhlFolder: dest1.appendingPathComponent("ascmhl"))
+        let dest2Paths = Set(dest2Generation.entries.map(\.relativePath))
+        XCTAssertFalse(dest2Paths.contains(corruptedRelativePath), "the failed file is never listed")
+        XCTAssertEqual(
+            dest2Paths, Set(dest1Generation.entries.map(\.relativePath)).subtracting([corruptedRelativePath]),
+            "the failed destination's generation lists exactly its verified files"
         )
     }
 }
