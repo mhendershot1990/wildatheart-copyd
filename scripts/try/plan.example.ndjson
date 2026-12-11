@@ -1,0 +1,3 @@
+{"path": "A_CARD/A001_C001.braw", "action": "copy", "targetFolder": "01_ORIGINALS/VIDEO/01/A/A001"}
+{"path": "SOUND/T001.WAV", "action": "copy", "targetFolder": "01_ORIGINALS/AUDIO/01"}
+{"path": "DCIM/IMG_0001.JPG", "action": "skip"}
