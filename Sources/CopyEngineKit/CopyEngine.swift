@@ -73,6 +73,29 @@ public actor CopyEngine {
     /// to land on `.paused`/`.cancelled` instead of `.completed`/`.failed`.
     private var pendingStopTarget: [String: JobState] = [:]
 
+    /// wah-copyd: event-driven coordination replacing the old 5 ms polling
+    /// loops. Every actor-state change that a waiter might care about (a job
+    /// enqueued, a job finishing its run, a scheduled job stopped) bumps
+    /// `changeGeneration` and resumes every parked waiter, which then re-checks
+    /// its own condition. Because the check-then-park happens synchronously on
+    /// the actor (no suspension in between), no wakeup can be lost.
+    private var changeGeneration = 0
+    private var changeWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func notifyChange() {
+        changeGeneration += 1
+        let waiters = changeWaiters
+        changeWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Returns as soon as `changeGeneration` differs from `generation` —
+    /// immediately, if a change already happened since the caller sampled it.
+    private func waitForChange(since generation: Int) async {
+        guard changeGeneration == generation else { return }
+        await withCheckedContinuation { changeWaiters.append($0) }
+    }
+
     public init(bundle: LibraryBundle, config: CopyEngineConfig = CopyEngineConfig()) {
         self.bundle = bundle
         self.config = config
@@ -89,7 +112,11 @@ public actor CopyEngine {
     /// - `mode: .index` is expected to be called with an empty `destinations` array:
     ///   the same rows are created, just with zero destinations, so each task is a
     ///   hash-only read of the source with no writes.
-    public func createJob(
+    /// - wah-copyd: with a `plan`, every file is still registered, but only
+    ///   planned files become tasks (`.copy` in offload jobs, `.inPlace` in
+    ///   index jobs), each written under its decision's `targetFolder`.
+    ///   `filesTotal`/`bytesTotal` then count tasks; the asset counts all files.
+    public nonisolated func createJob(
         source: URL,
         destinations: [URL],
         label: String,
@@ -100,27 +127,38 @@ public actor CopyEngine {
         maxRetries: Int = 1,
         preserveAttributes: AttributePreservation = .datesPerms,
         filter: FileFilter? = nil,
-        ejectSourceWhenDone: Bool = false
+        ejectSourceWhenDone: Bool = false,
+        plan: CopyPlanSource? = nil
     ) throws -> String {
-        let scanned = try FileScanner.scan(root: source, filter: filter)
-        let detectedClips = ClipDetector.detect(files: scanned)
-        // V2-M2: a shallow scan of `source` itself (never the already-scanned
-        // file list — `CardDetector` needs directory *names* `FileScanner` may
-        // not even have descended into) decides whether this is a recognized
-        // camera card, and if so, which vendor/reel.
+        // wah-copyd (M2): streamed, batched job creation. The old version
+        // scanned the whole card into memory, then inserted every row in one
+        // giant transaction on the engine actor — ~1 GB and 36 s of a blocked
+        // actor (no pause/cancel/status) for a 250k-file card, while holding
+        // the database write lock the whole time.
+        //
+        // Now: the job is inserted first as `isStaging` (invisible to the
+        // queue, recovery and listings), files are walked one directory at a
+        // time and inserted in batches of ~`insertBatchSize`, each in its own
+        // short transaction, and the final transaction fills in the totals and
+        // clears `isStaging`. Clip detection is per directory, which is exact:
+        // RED clips and image sequences never span directories. `nonisolated`
+        // so callers can run it off the actor; any failure deletes whatever
+        // was inserted.
         let cardDetection = CardDetector.detect(root: source)
         let sourceVolumeIdentity = Self.volumeIdentity(for: source)
-        let bytesTotal = scanned.reduce(Int64(0)) { $0 + $1.sizeBytes }
-        let filesTotal = scanned.count
         let now = Date()
         let jobId = UUID().uuidString
         let assetId = UUID().uuidString
+        let destinationRows = destinations.map { destination in
+            CopyDestinationRecord(
+                id: UUID().uuidString, jobId: jobId, rootPath: destination.path,
+                volumeUUID: Self.volumeIdentity(for: destination).uuid
+            )
+        }
+        let dbPool = bundle.dbPool
 
-        try bundle.dbPool.write { db in
-            // V2-M2: `.cameraCard` vs `.folder` now comes from `CardDetector`
-            // rather than always being `.folder` (v1's "simplest option" until
-            // this milestone had the detection logic to do otherwise).
-            let asset = AssetRecord(
+        try dbPool.write { db in
+            try AssetRecord(
                 id: assetId,
                 folderId: targetFolderId,
                 name: source.lastPathComponent,
@@ -130,71 +168,11 @@ public actor CopyEngine {
                 originPath: source.path,
                 registeredAt: now,
                 registrationMode: mode == .offload ? .offload : .indexed,
-                totalBytes: bytesTotal,
-                fileCount: filesTotal,
+                totalBytes: 0,
+                fileCount: 0,
                 cameraVendor: cardDetection.vendor,
                 reelName: cardDetection.reelName
-            )
-            try asset.insert(db)
-
-            // V2-M1: write every detected clip's `clip` row BEFORE the `file`
-            // rows that reference it (`file.clipId` is a foreign key), and
-            // build the lookups `initialThumbState` below needs: which
-            // relative path belongs to which clip, and — for image
-            // sequences only — which single member is the "middle frame"
-            // that actually gets thumbnailed.
-            var clipIdByRelativePath: [String: String] = [:]
-            var imageSequenceMemberPaths: Set<String> = []
-            var middleFrameRelativePaths: Set<String> = []
-            for detected in detectedClips {
-                let clipId = UUID().uuidString
-                try ClipRecord(
-                    id: clipId,
-                    assetId: assetId,
-                    name: detected.name,
-                    clipType: detected.clipType,
-                    directoryPath: detected.directoryPath,
-                    ext: detected.ext,
-                    frameCount: detected.frameCount,
-                    firstFrame: detected.firstFrame,
-                    lastFrame: detected.lastFrame,
-                    totalBytes: detected.totalBytes
-                ).insert(db)
-
-                for relativePath in detected.memberRelativePaths {
-                    clipIdByRelativePath[relativePath] = clipId
-                }
-                if detected.clipType == .imageSequence {
-                    imageSequenceMemberPaths.formUnion(detected.memberRelativePaths)
-                    let middleIndex = detected.frameCount / 2
-                    if detected.memberRelativePaths.indices.contains(middleIndex) {
-                        middleFrameRelativePaths.insert(detected.memberRelativePaths[middleIndex])
-                    }
-                }
-            }
-
-            var fileIds: [String: String] = [:] // relativePath -> file id
-            for scannedFile in scanned {
-                let fileId = UUID().uuidString
-                fileIds[scannedFile.relativePath] = fileId
-                try FileRecord(
-                    id: fileId,
-                    assetId: assetId,
-                    relativePath: scannedFile.relativePath,
-                    fileName: scannedFile.fileName,
-                    ext: scannedFile.ext,
-                    sizeBytes: scannedFile.sizeBytes,
-                    modDate: scannedFile.modDate,
-                    mediaKind: scannedFile.mediaKind,
-                    clipId: clipIdByRelativePath[scannedFile.relativePath],
-                    thumbState: Self.initialThumbState(
-                        for: scannedFile,
-                        imageSequenceMemberPaths: imageSequenceMemberPaths,
-                        middleFrameRelativePaths: middleFrameRelativePaths
-                    )
-                ).insert(db)
-            }
-
+            ).insert(db)
             try CopyJobRecord(
                 id: jobId,
                 createdAt: now,
@@ -204,49 +182,195 @@ public actor CopyEngine {
                 sourcePath: source.path,
                 sourceVolumeUUID: sourceVolumeIdentity.uuid,
                 assetId: assetId,
-                bytesTotal: bytesTotal,
-                filesTotal: filesTotal,
                 hashAlgos: HashAlgoCSV.join(hashAlgos),
                 verifyMode: verifyMode,
                 maxRetries: maxRetries,
                 preserveAttributes: preserveAttributes,
                 filterJSON: FileFilterJSON.encode(filter),
-                ejectSourceWhenDone: ejectSourceWhenDone
+                ejectSourceWhenDone: ejectSourceWhenDone,
+                isStaging: true
             ).insert(db)
+            for row in destinationRows { try row.insert(db) }
+        }
 
-            var destinationIds: [String] = []
-            for destination in destinations {
-                let destinationId = UUID().uuidString
-                destinationIds.append(destinationId)
-                let destinationVolumeUUID = Self.volumeIdentity(for: destination).uuid
-                try CopyDestinationRecord(
-                    id: destinationId, jobId: jobId, rootPath: destination.path, volumeUUID: destinationVolumeUUID
-                ).insert(db)
-            }
+        let context = InsertContext(
+            assetId: assetId, jobId: jobId, sourceRootPath: source.path,
+            destinationIds: destinationRows.map(\.id), mode: mode, plan: plan
+        )
+        var pendingDirectories: [[ScannedFile]] = []
+        var pendingCount = 0
+        var filesTotal = 0
+        var bytesTotal: Int64 = 0
+        var taskFiles = 0
+        var taskBytes: Int64 = 0
 
-            for scannedFile in scanned {
-                let taskId = UUID().uuidString
-                try CopyTaskRecord(
-                    id: taskId,
-                    jobId: jobId,
-                    fileId: fileIds[scannedFile.relativePath],
-                    sourcePath: source.appendingPathComponent(scannedFile.relativePath).path,
-                    relativePath: scannedFile.relativePath,
-                    sizeBytes: scannedFile.sizeBytes,
-                    state: .pending
-                ).insert(db)
-
-                for destinationId in destinationIds {
-                    try CopyTaskDestinationRecord(
-                        taskId: taskId,
-                        destinationId: destinationId,
-                        state: .pending
-                    ).insert(db)
+        func flush() throws {
+            guard !pendingDirectories.isEmpty else { return }
+            let batch = pendingDirectories
+            pendingDirectories = []
+            pendingCount = 0
+            try autoreleasepool {
+                try dbPool.write { db in
+                    for files in batch {
+                        let added = try Self.insertDirectory(files, context: context, db: db)
+                        taskFiles += added.files
+                        taskBytes += added.bytes
+                    }
                 }
             }
         }
 
+        do {
+            try FileScanner.walk(root: source, filter: filter) { files in
+                pendingDirectories.append(files)
+                pendingCount += files.count
+                filesTotal += files.count
+                bytesTotal += files.reduce(Int64(0)) { $0 + $1.sizeBytes }
+                if pendingCount >= Self.insertBatchSize { try flush() }
+            }
+            try flush()
+            try dbPool.write { db in
+                try db.execute(
+                    sql: "UPDATE asset SET totalBytes = ?, fileCount = ? WHERE id = ?",
+                    arguments: [bytesTotal, filesTotal, assetId]
+                )
+                try db.execute(
+                    sql: "UPDATE copyJob SET bytesTotal = ?, filesTotal = ?, isStaging = 0 WHERE id = ?",
+                    arguments: [taskBytes, taskFiles, jobId]
+                )
+            }
+        } catch {
+            try? Self.deleteJobAndAsset(jobId: jobId, assetId: assetId, db: dbPool)
+            throw error
+        }
+
         return jobId
+    }
+
+    /// Files per insert transaction while streaming a new job's rows.
+    static let insertBatchSize = 2_000
+
+    private struct InsertContext {
+        let assetId: String
+        let jobId: String
+        let sourceRootPath: String
+        let destinationIds: [String]
+        let mode: JobMode
+        let plan: CopyPlanSource?
+
+        /// `nil` = no task for this file; otherwise its target folder (or `.some(nil)` for the root).
+        func taskTarget(_ decision: PlanDecision?) -> String?? {
+            guard plan != nil else { return .some(nil) }
+            guard let decision else { return nil }  // not in the plan → registered only
+            switch (decision.action, mode) {
+            case (.copy, .offload): return .some(decision.targetFolder)
+            case (.inPlace, .index): return .some(nil)
+            default: return nil
+            }
+        }
+    }
+
+    /// Inserts one directory's clips, files, tasks and task-destination rows.
+    /// Returns how many tasks (and bytes) it created.
+    private static func insertDirectory(
+        _ files: [ScannedFile], context: InsertContext, db: Database
+    ) throws -> (files: Int, bytes: Int64) {
+        let decisions = try context.plan?.decisions(for: files.map(\.relativePath)) ?? [:]
+        var added = (files: 0, bytes: Int64(0))
+        // V2-M1: clip rows go in BEFORE the file rows that reference them
+        // (`file.clipId` is a foreign key). For image sequences, only the
+        // middle frame is thumbnailed.
+        var clipIdByRelativePath: [String: String] = [:]
+        var imageSequenceMemberPaths: Set<String> = []
+        var middleFrameRelativePaths: Set<String> = []
+        for detected in ClipDetector.detect(files: files) {
+            let clipId = UUID().uuidString
+            try ClipRecord(
+                id: clipId,
+                assetId: context.assetId,
+                name: detected.name,
+                clipType: detected.clipType,
+                directoryPath: detected.directoryPath,
+                ext: detected.ext,
+                frameCount: detected.frameCount,
+                firstFrame: detected.firstFrame,
+                lastFrame: detected.lastFrame,
+                totalBytes: detected.totalBytes
+            ).insert(db)
+            for relativePath in detected.memberRelativePaths {
+                clipIdByRelativePath[relativePath] = clipId
+            }
+            if detected.clipType == .imageSequence {
+                imageSequenceMemberPaths.formUnion(detected.memberRelativePaths)
+                let middleIndex = detected.frameCount / 2
+                if detected.memberRelativePaths.indices.contains(middleIndex) {
+                    middleFrameRelativePaths.insert(detected.memberRelativePaths[middleIndex])
+                }
+            }
+        }
+
+        let root = context.sourceRootPath.hasSuffix("/") ? String(context.sourceRootPath.dropLast()) : context.sourceRootPath
+        for scannedFile in files {
+            let fileId = UUID().uuidString
+            try FileRecord(
+                id: fileId,
+                assetId: context.assetId,
+                relativePath: scannedFile.relativePath,
+                fileName: scannedFile.fileName,
+                ext: scannedFile.ext,
+                sizeBytes: scannedFile.sizeBytes,
+                modDate: scannedFile.modDate,
+                mediaKind: scannedFile.mediaKind,
+                clipId: clipIdByRelativePath[scannedFile.relativePath],
+                thumbState: initialThumbState(
+                    for: scannedFile,
+                    imageSequenceMemberPaths: imageSequenceMemberPaths,
+                    middleFrameRelativePaths: middleFrameRelativePaths
+                )
+            ).insert(db)
+
+            guard let target = context.taskTarget(decisions[scannedFile.relativePath]) else { continue }
+            let taskId = UUID().uuidString
+            try CopyTaskRecord(
+                id: taskId,
+                jobId: context.jobId,
+                fileId: fileId,
+                sourcePath: root + "/" + scannedFile.relativePath,
+                relativePath: scannedFile.relativePath,
+                sizeBytes: scannedFile.sizeBytes,
+                state: .pending,
+                targetBase: target
+            ).insert(db)
+            for destinationId in context.destinationIds {
+                try CopyTaskDestinationRecord(taskId: taskId, destinationId: destinationId, state: .pending).insert(db)
+            }
+            added.files += 1
+            added.bytes += scannedFile.sizeBytes
+        }
+        return added
+    }
+
+    /// Job first (cascades its tasks/destinations, which reference the
+    /// asset's files), then the asset (cascades files/clips).
+    private static func deleteJobAndAsset(jobId: String, assetId: String, db dbPool: DatabasePool) throws {
+        try dbPool.write { db in
+            try db.execute(sql: "DELETE FROM copyJob WHERE id = ?", arguments: [jobId])
+            try db.execute(sql: "DELETE FROM asset WHERE id = ?", arguments: [assetId])
+        }
+    }
+
+    /// wah-copyd: deletes jobs left `isStaging` by a crash during
+    /// `createJob` (and their assets). Call at startup, before
+    /// `recoverInterruptedJobs`/`requeueScheduledJobs`. Returns their ids.
+    @discardableResult
+    public func purgeStagingJobs() throws -> [String] {
+        let staging = try bundle.dbPool.read { db in
+            try CopyJobRecord.filter(Column("isStaging") == true).fetchAll(db)
+        }
+        for job in staging {
+            try Self.deleteJobAndAsset(jobId: job.id, assetId: job.assetId ?? "", db: bundle.dbPool)
+        }
+        return staging.map(\.id)
     }
 
     /// V2-M3: creates a `.verify` job for an already-offloaded asset: re-reads
@@ -265,7 +389,7 @@ public actor CopyEngine {
     /// to. `hashAlgos` selects which algorithms to re-check; any algorithm
     /// that has no stored baseline (an asset never hashed with it) is simply
     /// skipped for that comparison rather than counted as a mismatch.
-    public func createVerifyJob(
+    public nonisolated func createVerifyJob(
         assetId: String,
         label: String,
         hashAlgos: [HashAlgorithm] = [.xxh64]
@@ -345,7 +469,7 @@ public actor CopyEngine {
     /// (every manifest entry itself verifies) still completes — `runJob`'s
     /// existing completion path already leaves a successful job's
     /// `errorSummary` untouched, so this note survives to `.completed`.
-    public func createMHLVerifyJob(manifestURL: URL, label: String) throws -> String {
+    public nonisolated func createMHLVerifyJob(manifestURL: URL, label: String) throws -> String {
         let (root, manifest) = try Self.resolveMHLManifest(at: manifestURL)
         let jobId = UUID().uuidString
         let now = Date()
@@ -507,6 +631,7 @@ public actor CopyEngine {
 
     /// Starts the background driver `Task` if one isn't already draining the queue.
     private func kickDriver() {
+        notifyChange()
         guard !isDriving else { return }
         isDriving = true
         Task { await self.driveQueue() }
@@ -521,15 +646,17 @@ public actor CopyEngine {
     /// every new `start`/`resume` call.
     private func driveQueue() async {
         while true {
+            let generation = changeGeneration
             let launchedAny = await launchEligibleJobs()
             if queue.isEmpty, runningJobIds.isEmpty {
                 break
             }
             if !launchedAny {
-                try? await Task.sleep(nanoseconds: 5_000_000)
+                await waitForChange(since: generation)
             }
         }
         isDriving = false
+        notifyChange()
     }
 
     /// Scans `queue` front-to-back once, launching (removing from `queue`, adding
@@ -588,6 +715,7 @@ public actor CopyEngine {
     private func finishRunning(jobId: String) {
         runningJobIds.remove(jobId)
         runningVolumeSets[jobId] = nil
+        notifyChange()
     }
 
     /// V2-M5: `jobId`'s volume set — its source's volume identity plus every one
@@ -700,7 +828,7 @@ public actor CopyEngine {
     /// itself, per the milestone's "final row write happens after cleanup" rule.
     private func requestStop(jobId: String, target: JobState) async {
         let dbPool = bundle.dbPool
-        enum Branch { case wasScheduled, wasRunning, alreadyStopping, terminal, missing }
+        enum Branch { case wasScheduled, wasRunning, alreadyStopping, wasPausedNowCancelled, terminal, missing }
 
         let branch: Branch = (try? await dbPool.write { db -> Branch in
             guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else { return .missing }
@@ -715,6 +843,13 @@ public actor CopyEngine {
                 return .wasRunning
             case .suspended:
                 return .alreadyStopping
+            case .paused where target == .cancelled:
+                // wah-copyd (M3): a paused job may hold resume partials, so
+                // cancelling it is meaningful: it ends the job and cleans up.
+                job.state = .cancelled
+                job.finishedAt = Date()
+                try job.update(db)
+                return .wasPausedNowCancelled
             case .paused, .cancelled, .failed, .completed:
                 return .terminal
             }
@@ -723,6 +858,8 @@ public actor CopyEngine {
         switch branch {
         case .wasScheduled:
             queue.removeAll { $0 == jobId }
+            config.eventSink?(.jobState(jobId: jobId, state: target, errorSummary: nil))
+            notifyChange()
 
         case .wasRunning, .alreadyStopping:
             // Last-writer-wins if pause and cancel race: whichever call observes
@@ -732,6 +869,11 @@ public actor CopyEngine {
             stopFlags[jobId] = flag
             flag.set()
             await waitUntilNoLongerActive(jobId: jobId)
+
+        case .wasPausedNowCancelled:
+            Self.discardPartials(jobId: jobId, dbPool: dbPool)
+            config.eventSink?(.jobState(jobId: jobId, state: .cancelled, errorSummary: nil))
+            notifyChange()
 
         case .terminal, .missing:
             break
@@ -760,7 +902,7 @@ public actor CopyEngine {
     /// reasoning above still holds per-job.
     private func waitUntilNoLongerActive(jobId: String) async {
         while runningJobIds.contains(jobId) {
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            await waitForChange(since: changeGeneration)
         }
     }
 
@@ -798,7 +940,46 @@ public actor CopyEngine {
         }
 
         queue.append(jobId)
+        config.eventSink?(.jobState(jobId: jobId, state: .scheduled, errorSummary: nil))
         kickDriver()
+    }
+
+    /// wah-copyd: like `resume`, but also accepts a `.failed` job — the
+    /// launcher's "Retry" action on a finished-with-failures offload. Failed
+    /// tasks are reset (attempt + 1) and re-run; `done` tasks are skipped, so
+    /// only the files that didn't verify are copied again.
+    public func retry(jobId: String) async throws {
+        try await bundle.dbPool.write { db in
+            guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else {
+                throw CopyEngineError.jobNotFound(jobId)
+            }
+            guard job.state == .failed else { return }
+            job.state = .paused
+            job.errorSummary = nil
+            try job.update(db)
+        }
+        try await resume(jobId: jobId)
+    }
+
+    /// wah-copyd: the scheduled queue lives in memory, so a job that was
+    /// `.scheduled` (queued, never started) when the process exited would
+    /// otherwise sit in the database forever. Re-enqueues every such job in
+    /// creation order. Call once at startup, after `recoverInterruptedJobs`.
+    @discardableResult
+    public func requeueScheduledJobs() async throws -> [String] {
+        let ids = try await bundle.dbPool.read { db in
+            try CopyJobRecord
+                .filter(Column("state") == JobState.scheduled.rawValue)
+                .filter(Column("isStaging") == false)
+                .order(Column("createdAt"))
+                .fetchAll(db)
+                .map(\.id)
+        }
+        let fresh = ids.filter { !queue.contains($0) && !runningJobIds.contains($0) }
+        guard !fresh.isEmpty else { return [] }
+        queue.append(contentsOf: fresh)
+        kickDriver()
+        return fresh
     }
 
     // MARK: - Crash recovery
@@ -857,23 +1038,19 @@ public actor CopyEngine {
                 try updatedJob.update(db)
             }
 
+            // wah-copyd (M3): partials with a resume checkpoint are kept; any
+            // other `.copying` file is a fragment with nothing to resume from.
+            let keep = (try? dbPool.read { db in
+                try Self.checkpointedPartialPaths(jobId: job.id, destinationRoots: destinations.map(\.rootPath), db: db)
+            }) ?? []
             for destination in destinations {
-                Self.deleteStrayCopyingFiles(under: URL(fileURLWithPath: destination.rootPath))
+                Self.deleteStrayCopyingFiles(under: URL(fileURLWithPath: destination.rootPath), keeping: keep)
             }
 
             recoveredIds.append(job.id)
         }
 
         return recoveredIds
-    }
-
-    private static func deleteStrayCopyingFiles(under root: URL) {
-        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
-            return
-        }
-        for case let url as URL in enumerator where url.pathExtension == "copying" {
-            try? FileManager.default.removeItem(at: url)
-        }
     }
 
     // MARK: - Test/UI helpers
@@ -884,6 +1061,7 @@ public actor CopyEngine {
     /// chosen over a continuation registry.
     public func awaitJob(jobId: String) async throws -> JobState {
         while true {
+            let generation = changeGeneration
             guard let state = try await bundle.dbPool.read({ db in
                 try CopyJobRecord.fetchOne(db, key: jobId)?.state
             }) else {
@@ -896,12 +1074,15 @@ public actor CopyEngine {
                 // hand the terminal state to the caller until the run has fully
                 // returned, so "awaited job" implies "manifests on disk".
                 if runningJobIds.contains(jobId) {
-                    try await Task.sleep(nanoseconds: 5_000_000)
+                    await waitForChange(since: generation)
                     continue
                 }
                 return state
             case .scheduled, .running, .suspended:
-                try await Task.sleep(nanoseconds: 5_000_000)
+                // Every transition out of these states is followed by a
+                // `notifyChange` (runJob's tail -> `finishRunning`, or
+                // `requestStop`'s scheduled branch).
+                await waitForChange(since: generation)
             }
         }
     }
@@ -909,7 +1090,7 @@ public actor CopyEngine {
     /// Waits until the engine's queue is empty and no job is running.
     public func waitUntilIdle() async {
         while isDriving || !runningJobIds.isEmpty || !queue.isEmpty {
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            await waitForChange(since: changeGeneration)
         }
     }
 
@@ -951,6 +1132,7 @@ public actor CopyEngine {
             return true
         }) ?? false
         guard shouldRun else { return }
+        config.eventSink?(.jobState(jobId: jobId, state: .running, errorSummary: nil))
 
         // Reuse an existing flag if `pause`/`cancel` already raced ahead of us and
         // registered one (and possibly already set it) — never clobber that.
@@ -965,7 +1147,16 @@ public actor CopyEngine {
         // and which per-task routine drives them.
         let jobForRun: CopyJobRecord? = (try? await dbPool.read { db in try CopyJobRecord.fetchOne(db, key: jobId) }) ?? nil
         let jobMode = jobForRun?.mode ?? .offload
-        let hashAlgorithms = jobForRun.map { HashAlgoCSV.parse($0.hashAlgos) } ?? [.xxh64]
+        var hashAlgorithms = jobForRun.map { HashAlgoCSV.parse($0.hashAlgos) } ?? [.xxh64]
+        // wah-copyd (M3): offload/index jobs check the source against the
+        // card's own manifest, computing any algorithm it uses that the job
+        // didn't ask for (e.g. a camera that writes MD5).
+        let cardManifest: CardManifest? = (jobMode == .offload || jobMode == .index)
+            ? jobForRun.flatMap { CardManifest.load(sourceRoot: URL(fileURLWithPath: $0.sourcePath)) }
+            : nil
+        for algo in cardManifest?.algorithms ?? [] where !hashAlgorithms.contains(algo) {
+            hashAlgorithms.append(algo)
+        }
         let verifyMode = jobForRun?.verifyMode ?? .standard
         let maxRetries = max(1, jobForRun?.maxRetries ?? 1)
         let preserveAttributes = jobForRun?.preserveAttributes ?? .datesPerms
@@ -974,34 +1165,51 @@ public actor CopyEngine {
             try CopyDestinationRecord.filter(Column("jobId") == jobId).fetchAll(db)
         }) ?? []
 
-        let tracker = ProgressTracker(dbPool: dbPool, jobId: jobId)
+        // Seed from already-done tasks so a resumed job's counters continue.
+        let base = (try? await dbPool.read { db -> (Int64, Int) in
+            let row = try Row.fetchOne(
+                db,
+                sql: "SELECT COALESCE(SUM(sizeBytes), 0), COUNT(*) FROM copyTask WHERE jobId = ? AND state = ?",
+                arguments: [jobId, TaskState.done.rawValue]
+            )
+            return (row?[0] ?? 0, row?[1] ?? 0)
+        }) ?? (0, 0)
+        let tracker = ProgressTracker(
+            dbPool: dbPool, jobId: jobId, baseBytes: base.0, baseFiles: base.1, eventSink: jobConfig.eventSink
+        )
 
         /// Runs one pass over exactly `passTasks`, bounded to
         /// `config.maxConcurrentFiles` concurrent files, dispatching each to the
         /// routine its job `mode` calls for. Shared by the initial pass and every
         /// retry pass below.
-        func runPass(_ passTasks: [CopyTaskRecord]) async {
+        /// wah-copyd (M2): a pass streams `.pending` tasks from the database in
+        /// pages of `TaskPager.pageSize` (keyset-paginated by id) instead of
+        /// materializing every task of a 250k-file job up front.
+        func runPass() async {
             await withTaskGroup(of: Void.self) { group in
-                var iterator = passTasks.makeIterator()
+                let iterator = TaskPager(dbPool: dbPool, jobId: jobId)
                 var inFlight = 0
 
                 func startNext() {
                     guard !flag.isSet(), let task = iterator.next() else { return }
                     inFlight += 1
                     group.addTask {
-                        switch jobMode {
-                        case .verify:
-                            Self.runVerifyTask(
-                                task, dbPool: dbPool, config: jobConfig, hashAlgorithms: hashAlgorithms, tracker: tracker
-                            )
-                        case .mhlVerify:
-                            Self.runMHLVerifyTask(task, dbPool: dbPool, config: jobConfig, tracker: tracker)
-                        case .offload, .index:
-                            Self.runTask(
-                                task, destinations: destinations, dbPool: dbPool, config: jobConfig,
-                                hashAlgorithms: hashAlgorithms, verifyMode: verifyMode,
-                                preserveAttributes: preserveAttributes, tracker: tracker
-                            )
+                        // Per-file work blocks on disk I/O; keep it off the cooperative pool.
+                        await BlockingIO.run { [jobConfig, hashAlgorithms] in
+                            switch jobMode {
+                            case .verify:
+                                Self.runVerifyTask(
+                                    task, dbPool: dbPool, config: jobConfig, hashAlgorithms: hashAlgorithms, tracker: tracker
+                                )
+                            case .mhlVerify:
+                                Self.runMHLVerifyTask(task, dbPool: dbPool, config: jobConfig, tracker: tracker)
+                            case .offload, .index:
+                                Self.runTask(
+                                    task, destinations: destinations, dbPool: dbPool, config: jobConfig,
+                                    hashAlgorithms: hashAlgorithms, verifyMode: verifyMode,
+                                    preserveAttributes: preserveAttributes, cardManifest: cardManifest, tracker: tracker
+                                )
+                            }
                         }
                     }
                 }
@@ -1017,54 +1225,45 @@ public actor CopyEngine {
             }
         }
 
-        let initialTasks = (try? await dbPool.read { db in
-            try CopyTaskRecord
-                .filter(Column("jobId") == jobId)
-                .filter(Column("state") == TaskState.pending.rawValue)
-                .order(Column("id"))
-                .fetchAll(db)
-        }) ?? []
-        await runPass(initialTasks)
+        await runPass()
 
         // V2-M5 retry policy: after the first pass, while tasks remain `.failed`
         // and `maxRetries` allows another attempt, reset exactly those tasks — and
-        // ALL of their destinations, including ones that already failed, per the
-        // milestone's "simplest correct" retry shape — back to `.pending`, bump
-        // each task's `attempt`, and run another pass. Stops early the moment no
-        // failures remain, and respects a cooperative stop between passes (checked
-        // before resetting anything, so a stop never gets "undone" by a retry).
+        // ALL of their destinations, including ones that already failed — back
+        // to `.pending`, bump each task's `attempt`, and run another pass. Stops
+        // early the moment no failures remain, and respects a cooperative stop
+        // between passes. wah-copyd (M2): failures are reset in pages, and the
+        // next pass streams them back as `.pending` tasks.
         var attemptsUsed = 1
         while !flag.isSet(), attemptsUsed < maxRetries {
-            let failedTasks = (try? await dbPool.read { db in
-                try CopyTaskRecord
-                    .filter(Column("jobId") == jobId)
-                    .filter(Column("state") == TaskState.failed.rawValue)
-                    .order(Column("id"))
-                    .fetchAll(db)
-            }) ?? []
-            guard !failedTasks.isEmpty else { break }
-
-            let resetTasks = (try? await dbPool.write { db in
-                try failedTasks.map { try Self.resetFailedTaskForRetry($0, in: db) }
-            }) ?? []
+            let resetCount = (try? await Self.resetFailedTasksInPages(jobId: jobId, dbPool: dbPool)) ?? 0
+            guard resetCount > 0 else { break }
             attemptsUsed += 1
-            await runPass(resetTasks)
+            await runPass()
         }
 
         let stopTarget = pendingStopTarget[jobId]
         pendingStopTarget[jobId] = nil
         stopFlags[jobId] = nil
 
-        let finalTasks = (try? await dbPool.read { db in
-            try CopyTaskRecord.filter(Column("jobId") == jobId).fetchAll(db)
-        }) ?? []
-        let doneTasks = finalTasks.filter { $0.state == .done }
-        let failedCount = finalTasks.filter { $0.state == .failed }.count
+        // wah-copyd (M2): aggregates in SQL rather than loading every task.
+        typealias Counts = (total: Int, done: Int, doneBytes: Int64, failed: Int)
+        let counts: Counts = (try? await dbPool.read { db -> Counts in
+            let row = try Row.fetchOne(db, sql: """
+                SELECT COUNT(*),
+                       COALESCE(SUM(state = ?), 0),
+                       COALESCE(SUM(CASE WHEN state = ? THEN sizeBytes ELSE 0 END), 0),
+                       COALESCE(SUM(state = ?), 0)
+                FROM copyTask WHERE jobId = ?
+                """, arguments: [TaskState.done.rawValue, TaskState.done.rawValue, TaskState.failed.rawValue, jobId])
+            return (row?[0] ?? 0, row?[1] ?? 0, row?[2] ?? 0, row?[3] ?? 0)
+        }) ?? (0, 0, 0, 0)
+        let failedCount = counts.failed
 
         try? await dbPool.write { db in
             guard var job = try CopyJobRecord.fetchOne(db, key: jobId) else { return }
-            job.bytesDone = doneTasks.reduce(Int64(0)) { $0 + $1.sizeBytes }
-            job.filesDone = doneTasks.count
+            job.bytesDone = counts.doneBytes
+            job.filesDone = counts.done
             if let stopTarget {
                 job.state = stopTarget
                 if stopTarget == .cancelled {
@@ -1075,10 +1274,14 @@ public actor CopyEngine {
                 job.finishedAt = Date()
             } else {
                 job.state = .failed
-                job.errorSummary = "\(failedCount) of \(finalTasks.count) files failed"
+                job.errorSummary = "\(failedCount) of \(counts.total) files failed"
                 job.finishedAt = Date()
             }
             try job.update(db)
+        }
+
+        if stopTarget == .cancelled {
+            Self.discardPartials(jobId: jobId, dbPool: dbPool)
         }
 
         // V2-M5: `copyDestination.status` is only ever settled once the job has
@@ -1094,11 +1297,14 @@ public actor CopyEngine {
         if stopTarget == nil {
             try? await dbPool.write { db in
                 for destination in destinations {
-                    let ctds = try CopyTaskDestinationRecord
+                    // wah-copyd (M2): a count over the (destinationId, state)
+                    // index instead of fetching every row for this destination.
+                    let unverified = try CopyTaskDestinationRecord
                         .filter(Column("destinationId") == destination.id)
-                        .fetchAll(db)
+                        .filter(Column("state") != TaskDestinationState.verified.rawValue)
+                        .fetchCount(db)
                     guard var updated = try CopyDestinationRecord.fetchOne(db, key: destination.id) else { continue }
-                    updated.status = ctds.allSatisfy { $0.state == .verified } ? .completed : .failed
+                    updated.status = unverified == 0 ? .completed : .failed
                     try updated.update(db)
                 }
             }
@@ -1138,6 +1344,14 @@ public actor CopyEngine {
                     jobId: jobId, destinations: completedDestinations, operatorName: jobConfig.operatorName, dbPool: dbPool
                 )
             }
+        }
+
+        // wah-copyd: announce the settled state only now — after destination
+        // settling, the end-of-job flush and MHL writes — so a client that sees
+        // `.completed` can rely on manifests being on disk.
+        if let sink = jobConfig.eventSink,
+           let settled = try? await dbPool.read({ db in try CopyJobRecord.fetchOne(db, key: jobId) }) {
+            sink(.jobState(jobId: jobId, state: settled.state, errorSummary: settled.errorSummary))
         }
     }
 
@@ -1187,27 +1401,49 @@ public actor CopyEngine {
             // (`task.extraHashes`, plus the always-present `sourceXXH64`) goes
             // into the manifest — `MHLWriter` emits one element per entry per
             // algorithm.
-            let entries = (try? await dbPool.read { db -> [MHLEntry] in
-                let verifiedTaskIds = try CopyTaskDestinationRecord
-                    .filter(Column("destinationId") == destination.id)
-                    .filter(Column("state") == TaskDestinationState.verified.rawValue)
-                    .select(Column("taskId"), as: String.self)
-                    .fetchAll(db)
-                guard !verifiedTaskIds.isEmpty else { return [] }
-                let tasks = try CopyTaskRecord.filter(verifiedTaskIds.contains(Column("id"))).fetchAll(db)
-                return tasks.map { task in
-                    var hashes = ExtraHashesJSON.decode(task.extraHashes)
-                    hashes[.xxh64] = task.sourceXXH64 ?? ""
-                    return MHLEntry(relativePath: task.relativePath, sizeBytes: task.sizeBytes, hashes: hashes, hashDate: now)
-                }
-            }) ?? []
-
+            // wah-copyd (M2): entries are streamed from a cursor, sorted by path,
+            // straight into the generation file — no `[MHLEntry]` for the whole
+            // destination, no giant `IN (...)` list of task ids.
+            //
+            // wah-copyd (copy plans): one ASC-MHL history per target folder the
+            // plan wrote into (`targetBase`), with paths relative to that folder —
+            // each folder holds an intact card structure and its own manifest.
             do {
-                _ = try MHLWriter.writeGeneration(
-                    destinationRoot: URL(fileURLWithPath: destination.rootPath),
-                    entries: entries,
-                    creatorInfo: creatorInfo
-                )
+                let bases = try await dbPool.read { db in
+                    try String?.fetchAll(db, sql: """
+                        SELECT DISTINCT t.targetBase FROM copyTaskDestination d
+                        JOIN copyTask t ON t.id = d.taskId
+                        WHERE d.destinationId = ? AND d.state = ?
+                        ORDER BY t.targetBase
+                        """, arguments: [destination.id, TaskDestinationState.verified.rawValue])
+                }
+                for base in bases.isEmpty ? [nil] : bases {
+                    let manifestRoot = base.map { URL(fileURLWithPath: destination.rootPath).appendingPathComponent($0) }
+                        ?? URL(fileURLWithPath: destination.rootPath)
+                    _ = try MHLWriter.writeGeneration(destinationRoot: manifestRoot, creatorInfo: creatorInfo) { emit in
+                        try dbPool.read { db in
+                            let cursor = try Row.fetchCursor(db, sql: """
+                                SELECT t.relativePath, t.sizeBytes, t.sourceXXH64, t.extraHashes
+                                FROM copyTaskDestination d
+                                JOIN copyTask t ON t.id = d.taskId
+                                WHERE d.destinationId = ? AND d.state = ? AND t.targetBase IS ?
+                                ORDER BY t.relativePath
+                                """, arguments: [destination.id, TaskDestinationState.verified.rawValue, base])
+                            while let row = try cursor.next() {
+                                // Per-row pool: JSON decoding and date formatting
+                                // autorelease Foundation objects.
+                                try autoreleasepool {
+                                    var hashes = ExtraHashesJSON.decode(row["extraHashes"])
+                                    hashes[.xxh64] = (row["sourceXXH64"] as String?) ?? ""
+                                    try emit(MHLEntry(
+                                        relativePath: row["relativePath"], sizeBytes: row["sizeBytes"],
+                                        hashes: hashes, hashDate: now
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
             } catch {
                 failureNotes.append("MHL write failed at \(destination.rootPath): \(error)")
             }
@@ -1244,6 +1480,25 @@ public actor CopyEngine {
     /// stale row up front so a retried task never leaves duplicate
     /// `fileInstance` rows behind. Must be called from inside a `dbPool.write`
     /// transaction (it takes the already-open `Database`, not the pool).
+    /// Resets every `.failed` task of `jobId` for another attempt, a page at
+    /// a time (each page its own short transaction). Returns how many.
+    private static func resetFailedTasksInPages(jobId: String, dbPool: DatabasePool) async throws -> Int {
+        var total = 0
+        while true {
+            let reset = try await dbPool.write { db -> Int in
+                let page = try CopyTaskRecord
+                    .filter(Column("jobId") == jobId)
+                    .filter(Column("state") == TaskState.failed.rawValue)
+                    .limit(TaskPager.pageSize)
+                    .fetchAll(db)
+                for task in page { _ = try resetFailedTaskForRetry(task, in: db) }
+                return page.count
+            }
+            total += reset
+            if reset < TaskPager.pageSize { return total }
+        }
+    }
+
     private static func resetFailedTaskForRetry(_ task: CopyTaskRecord, in db: Database) throws -> CopyTaskRecord {
         var task = task
         task.state = .pending
@@ -1262,7 +1517,7 @@ public actor CopyEngine {
             for ctd in ctds {
                 guard let destination = try CopyDestinationRecord.fetchOne(db, key: ctd.destinationId) else { continue }
                 let absolutePath = URL(fileURLWithPath: destination.rootPath)
-                    .appendingPathComponent(task.relativePath).path
+                    .appendingPathComponent(task.destinationRelativePath).path
                 _ = try FileInstanceRecord
                     .filter(Column("fileId") == fileId)
                     .filter(Column("absolutePath") == absolutePath)
@@ -1288,6 +1543,7 @@ public actor CopyEngine {
         hashAlgorithms: [HashAlgorithm],
         verifyMode: VerifyMode,
         preserveAttributes: AttributePreservation,
+        cardManifest: CardManifest?,
         tracker: ProgressTracker
     ) {
         // 1. DB write BEFORE acting.
@@ -1297,17 +1553,33 @@ public actor CopyEngine {
             try t.update(db)
         }
 
+        // wah-copyd (M3): what the scan saw (checked before copying) and any
+        // resume checkpoint left by an earlier, interrupted attempt.
+        let (checkpoint, scannedModDate) = (try? dbPool.read { db -> (CopyTaskCheckpointRecord?, Date?) in
+            let checkpoint = try CopyTaskCheckpointRecord.fetchOne(db, key: task.id)
+            let file = try task.fileId.flatMap { try FileRecord.fetchOne(db, key: $0) }
+            return (checkpoint, file?.modDate)
+        }) ?? (nil, nil)
+
         let targets = destinations.map { CopyDestinationTarget(destinationId: $0.id, rootPath: $0.rootPath) }
         let outcome = CopyPipeline.copyAndVerify(
             sourcePath: task.sourcePath,
-            relativePath: task.relativePath,
+            relativePath: task.destinationRelativePath,
             destinations: targets,
             hashAlgorithms: hashAlgorithms,
             verifyMode: verifyMode,
             preserveAttributes: preserveAttributes,
             config: config,
+            expectedSource: ExpectedSource(size: task.sizeBytes, modDate: scannedModDate),
+            resume: checkpoint.map(Self.resumePoint(from:)),
+            onCheckpoint: { point in Self.saveCheckpoint(point, taskId: task.id, dbPool: dbPool) },
             onProgress: { tracker.addBytes($0) }
         )
+
+        // The checkpoint only outlives this call when the partials were kept.
+        if !(outcome.stopped && outcome.keptPartial) {
+            Self.deleteCheckpoint(taskId: task.id, dbPool: dbPool)
+        }
 
         if outcome.stopped {
             // Cooperative pause/cancel: the pipeline already deleted whatever partial
@@ -1344,8 +1616,14 @@ public actor CopyEngine {
                 guard var t = try CopyTaskRecord.fetchOne(db, key: task.id) else { return }
                 t.state = .failed
                 t.errorMessage = writeFailure
+                t.failureKind = outcome.failureKind?.rawValue
                 try t.update(db)
             }
+            config.eventSink?(.fileFinished(FileFinishedEvent(
+                jobId: task.jobId, taskId: task.id, relativePath: task.relativePath, sizeBytes: task.sizeBytes,
+                attempt: task.attempt, success: false, sourceHashes: [:], destinations: [], errorMessage: writeFailure,
+                failureKind: outcome.failureKind?.rawValue, notes: outcome.notes
+            )))
             return
         }
 
@@ -1361,9 +1639,13 @@ public actor CopyEngine {
         }
 
         let allVerified = outcome.destinationResults.allSatisfy { $0.verified }
+        // wah-copyd (M3) source verification, part 3: if the card carries its
+        // own ASC-MHL / MHL, the source must match it. Every copy can verify
+        // against what was read and still be wrong if the card itself is.
+        let manifestMismatch = cardManifest?.mismatch(path: task.relativePath, against: outcome.sourceHashes)
         // V2-M3: even if every destination verified, `.paranoid` mode's later
         // re-read of the source can still fail the task outright.
-        let success = allVerified && outcome.paranoidMismatch == nil
+        let success = allVerified && outcome.paranoidMismatch == nil && manifestMismatch == nil
 
         try? dbPool.write { db in
             for result in outcome.destinationResults {
@@ -1393,11 +1675,17 @@ public actor CopyEngine {
             } else if let paranoidMismatch = outcome.paranoidMismatch {
                 t.state = .failed
                 t.errorMessage = paranoidMismatch
+                t.failureKind = FileFailureKind.paranoidMismatch.rawValue
+            } else if let manifestMismatch, allVerified {
+                t.state = .failed
+                t.errorMessage = manifestMismatch
+                t.failureKind = FileFailureKind.sourceManifestMismatch.rawValue
             } else {
                 let failedResults = outcome.destinationResults.filter { !$0.verified }
                 let details = failedResults.map { "\($0.rootPath) (\($0.errorMessage ?? "hash mismatch"))" }
                 t.state = .failed
                 t.errorMessage = "verification failed at destination(s): \(details.joined(separator: ", "))"
+                t.failureKind = FileFailureKind.destination.rawValue
             }
             try t.update(db)
 
@@ -1448,6 +1736,29 @@ public actor CopyEngine {
                         .insert(db, onConflict: .replace)
                 }
             }
+        }
+
+        if let sink = config.eventSink {
+            let settled = try? dbPool.read { db in try CopyTaskRecord.fetchOne(db, key: task.id) }
+            sink(.fileFinished(FileFinishedEvent(
+                jobId: task.jobId,
+                taskId: task.id,
+                relativePath: task.relativePath,
+                sizeBytes: task.sizeBytes,
+                attempt: task.attempt,
+                success: success,
+                sourceHashes: Dictionary(uniqueKeysWithValues: outcome.sourceHashes.map { ($0.key.rawValue, $0.value) }),
+                destinations: outcome.destinationResults.map {
+                    FileFinishedEvent.Destination(
+                        destinationId: $0.destinationId, rootPath: $0.rootPath,
+                        verified: $0.verified, errorMessage: $0.errorMessage
+                    )
+                },
+                errorMessage: success ? nil : (settled?.errorMessage ?? outcome.paranoidMismatch),
+                failureKind: success ? nil : settled?.failureKind,
+                resumedFromOffset: outcome.resumedFromOffset,
+                notes: outcome.notes
+            )))
         }
     }
 
@@ -1664,5 +1975,45 @@ public actor CopyEngine {
             }
             try t.update(db)
         }
+    }
+}
+
+/// wah-copyd (M2): streams a job's `.pending` tasks in id order, one page at a
+/// time. Keyset pagination (`id > lastId`) means tasks that change state while
+/// the pass runs are neither skipped nor repeated. Only touched from the
+/// pass's own task-group body, so it needs no locking.
+final class TaskPager: @unchecked Sendable {
+    static let pageSize = 1_000
+
+    private let dbPool: DatabasePool
+    private let jobId: String
+    private var page: [CopyTaskRecord] = []
+    private var index = 0
+    private var lastId: String?
+    private var exhausted = false
+
+    init(dbPool: DatabasePool, jobId: String) {
+        self.dbPool = dbPool
+        self.jobId = jobId
+    }
+
+    func next() -> CopyTaskRecord? {
+        if index >= page.count {
+            guard !exhausted else { return nil }
+            let lastId = lastId
+            page = (try? dbPool.read { db in
+                var request = CopyTaskRecord
+                    .filter(Column("jobId") == jobId)
+                    .filter(Column("state") == TaskState.pending.rawValue)
+                if let lastId { request = request.filter(Column("id") > lastId) }
+                return try request.order(Column("id")).limit(Self.pageSize).fetchAll(db)
+            }) ?? []
+            index = 0
+            exhausted = page.count < Self.pageSize
+            self.lastId = page.last?.id
+            guard !page.isEmpty else { return nil }
+        }
+        defer { index += 1 }
+        return page[index]
     }
 }

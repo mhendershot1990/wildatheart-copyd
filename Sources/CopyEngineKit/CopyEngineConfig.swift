@@ -154,6 +154,23 @@ public struct CopyEngineConfig: Sendable {
     /// `MHLCreatorInfo`'s own default.
     public var operatorName: String?
 
+    /// wah-copyd: receives `EngineEvent`s (job state changes, throttled
+    /// progress, per-file outcomes). Called synchronously on whatever thread
+    /// produced the event, so it must be cheap and thread-safe. `nil` (the
+    /// default) emits nothing.
+    public var eventSink: (@Sendable (EngineEvent) -> Void)?
+
+    /// wah-copyd (M2): where copy/verify I/O buffers come from. The shared
+    /// pool's budget bounds buffer memory across every engine in the process;
+    /// tests may inject a small pool to observe the bound.
+    public var bufferPool: BufferPool
+
+    /// wah-copyd (M3): how many bytes are written between resume checkpoints
+    /// (each one flushes the partial files and records the offset). Files
+    /// smaller than this never checkpoint, so a stop still deletes their
+    /// partials — they're cheap to redo. Default 256 MiB.
+    public var checkpointInterval: Int64
+
     public init(
         chunkSize: Int = 8 * 1024 * 1024,
         maxConcurrentFiles: Int = 4,
@@ -172,7 +189,10 @@ public struct CopyEngineConfig: Sendable {
         shouldStop: @escaping @Sendable () -> Bool = { false },
         onChunk: (@Sendable () -> Void)? = nil,
         preSourceReReadHook: (@Sendable (URL) -> Void)? = nil,
-        operatorName: String? = nil
+        operatorName: String? = nil,
+        eventSink: (@Sendable (EngineEvent) -> Void)? = nil,
+        bufferPool: BufferPool = .shared,
+        checkpointInterval: Int64 = 256 << 20
     ) {
         self.chunkSize = chunkSize
         self.maxConcurrentFiles = maxConcurrentFiles
@@ -187,6 +207,9 @@ public struct CopyEngineConfig: Sendable {
         self.onChunk = onChunk
         self.preSourceReReadHook = preSourceReReadHook
         self.operatorName = operatorName
+        self.eventSink = eventSink
+        self.bufferPool = bufferPool
+        self.checkpointInterval = checkpointInterval
     }
 }
 

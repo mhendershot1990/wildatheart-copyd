@@ -301,6 +301,10 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
     /// once this job finishes. Not acted upon until V2-M7; stored now so the
     /// column exists ahead of that milestone.
     public var ejectSourceWhenDone: Bool
+    /// wah-copyd (`v7` migration): `true` while `CopyEngine.createJob` is still
+    /// inserting this job's rows in batches. Staging jobs are never queued,
+    /// recovered or resumed; leftovers from a crash are deleted at startup.
+    public var isStaging: Bool
 
     public init(
         id: String,
@@ -323,7 +327,8 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         maxRetries: Int = 1,
         preserveAttributes: AttributePreservation = .datesPerms,
         filterJSON: String? = nil,
-        ejectSourceWhenDone: Bool = false
+        ejectSourceWhenDone: Bool = false,
+        isStaging: Bool = false
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -346,6 +351,7 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         self.preserveAttributes = preserveAttributes
         self.filterJSON = filterJSON
         self.ejectSourceWhenDone = ejectSourceWhenDone
+        self.isStaging = isStaging
     }
 }
 
@@ -394,6 +400,18 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
     /// this task's `hashAlgos` computed, algorithm raw value -> hex/id
     /// string. `nil` when the job only computed `xxh64` (the default).
     public var extraHashes: String?
+    /// wah-copyd (`v8` migration): `FileFailureKind.rawValue` when the task
+    /// failed for a classifiable reason (`source_changed`, …); `nil` otherwise.
+    public var failureKind: String?
+    /// wah-copyd (`v9` migration, copy plans): folder under each destination
+    /// root this file is written into; the card-relative path is kept under
+    /// it. `nil` = the destination root itself (no plan).
+    public var targetBase: String?
+
+    /// Path under each destination root: `targetBase/relativePath`.
+    public var destinationRelativePath: String {
+        targetBase.map { $0 + "/" + relativePath } ?? relativePath
+    }
 
     public init(
         id: String,
@@ -406,7 +424,9 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
         sourceXXH64: String? = nil,
         attempt: Int = 0,
         errorMessage: String? = nil,
-        extraHashes: String? = nil
+        extraHashes: String? = nil,
+        failureKind: String? = nil,
+        targetBase: String? = nil
     ) {
         self.id = id
         self.jobId = jobId
@@ -419,6 +439,39 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
         self.attempt = attempt
         self.errorMessage = errorMessage
         self.extraHashes = extraHashes
+        self.failureKind = failureKind
+        self.targetBase = targetBase
+    }
+}
+
+// MARK: - copyTaskCheckpoint
+
+/// wah-copyd (`v8` migration): a resume point for a partially copied file —
+/// every destination's `<file>.copying` holds at least `offset` bytes read
+/// from a source with this identity. Deleted when the task finishes or the
+/// job is cancelled.
+public struct CopyTaskCheckpointRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "copyTaskCheckpoint"
+
+    public var taskId: String
+    public var offset: Int64
+    public var sourceSize: Int64
+    public var sourceMtimeNanos: Int64
+    public var sourceInode: Int64
+    public var sourceDevice: Int64
+    public var updatedAt: Date
+
+    public init(
+        taskId: String, offset: Int64, sourceSize: Int64, sourceMtimeNanos: Int64,
+        sourceInode: Int64, sourceDevice: Int64, updatedAt: Date
+    ) {
+        self.taskId = taskId
+        self.offset = offset
+        self.sourceSize = sourceSize
+        self.sourceMtimeNanos = sourceMtimeNanos
+        self.sourceInode = sourceInode
+        self.sourceDevice = sourceDevice
+        self.updatedAt = updatedAt
     }
 }
 

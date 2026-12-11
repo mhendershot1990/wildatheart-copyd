@@ -369,6 +369,51 @@ enum Migrations {
             }
         }
 
+        // wah-copyd (M2):
+        // - `copyJob.isStaging`: a job whose rows are still being inserted in
+        //   batches. The queue, crash recovery and listings ignore staging
+        //   jobs; `CopyEngine` deletes any left behind by a crash at startup.
+        // - Indexes for the per-destination/per-state queries a 250k-file job
+        //   runs (the composite primary key `(taskId, destinationId)` can't
+        //   serve a lookup by `destinationId` alone; `copyTask(jobId, state)`
+        //   is already covered by v1's `idx_task_job_state`).
+        migrator.registerMigration("v7") { db in
+            try db.alter(table: CopyJobRecord.databaseTableName) { t in
+                t.add(column: "isStaging", .boolean).notNull().defaults(to: false)
+            }
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS copyTaskDestination_destination_state
+                    ON copyTaskDestination(destinationId, state);
+                """)
+        }
+
+        // wah-copyd (M3): byte-level resume.
+        // - `copyTaskCheckpoint`: one row per partially copied file.
+        // - `copyTask.failureKind`: machine-readable failure reason.
+        migrator.registerMigration("v8") { db in
+            try db.create(table: CopyTaskCheckpointRecord.databaseTableName) { t in
+                t.column("taskId", .text).primaryKey()
+                    .references(CopyTaskRecord.databaseTableName, onDelete: .cascade)
+                t.column("offset", .integer).notNull()
+                t.column("sourceSize", .integer).notNull()
+                t.column("sourceMtimeNanos", .integer).notNull()
+                t.column("sourceInode", .integer).notNull()
+                t.column("sourceDevice", .integer).notNull()
+                t.column("updatedAt", .datetime).notNull()
+            }
+            try db.alter(table: CopyTaskRecord.databaseTableName) { t in
+                t.add(column: "failureKind", .text)
+            }
+        }
+
+        // wah-copyd (copy plans): per-task target folder under each
+        // destination root.
+        migrator.registerMigration("v9") { db in
+            try db.alter(table: CopyTaskRecord.databaseTableName) { t in
+                t.add(column: "targetBase", .text)
+            }
+        }
+
         return migrator
     }
 }

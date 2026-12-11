@@ -1,35 +1,308 @@
-# Offload
+# wah-copy (`wah-copyd`)
 
-Offload is a macOS media offload tool: register camera cards or arbitrary folders
-into a library, copy their contents to one or more destinations with byte-for-byte
-verification (xxh64), or just index a source in place without copying. Every
-offload/index job is resumable — pause, cancel, and crash recovery are all
-first-class — and every file gets a background-generated thumbnail plus a handful
-of cheap metadata fields (duration, codec, resolution, timecode) once a video or
-image copy/index finishes.
+The copy engine behind Wild at Heart offloads. It replaces Hedge OffShoot. It is a
+headless macOS helper, `wah-copyd`, that the wildatheart Electron launcher starts
+and drives over newline-delimited JSON on stdin/stdout.
+
+What it does:
+
+- Copies a card or folder to one or more destinations from a single read of the
+  source, then verifies every destination byte-for-byte.
+- Hashes with xxh64 always, plus optional xxh3, MD5, SHA-1, SHA-256 and C4.
+  Standard or paranoid verify (paranoid re-reads the source too).
+- Writes ASC-MHL v2 manifests and keeps a durable job queue.
+- Supports pause, resume, cancel and retry, and recovers after a crash.
+- **Resumes interrupted files from where they stopped** rather than from
+  byte 0. Every 256 MiB it flushes the partial files and records a
+  checkpoint. On resume it re-reads the source up to that point to rebuild
+  the hashes, and only continues if every destination's partial still
+  matches; otherwise it starts the file over.
+- **Verifies the source as well as the copies:**
+  - Before copying, the source must still have the size and modification
+    time the scan recorded.
+  - It must not change while it's being read.
+  - It must match the card's own ASC-MHL / MHL checksums, if the card has
+    them. Any algorithm the card's manifest uses is computed too.
+  - Unreadable sectors are retried with smaller reads, and if they still
+    fail the error is reported with its byte offset.
+- Keeps memory use bounded on very large jobs: on a 250k-file / 7 GB card,
+  peak memory is about 250 MB (see `scripts/stress`).
+- **Reads clip metadata** after each offload or index job (see "Clip
+  metadata" below):
+  - identifies each file's format from its first bytes rather than its
+    extension
+  - uses the bundled LGPL ffprobe for codec, resolution, frame rate,
+    duration, timecode and audio
+  - for RED and BRAW, reads basic metadata from the files the camera writes
+    alongside the clip (`.RMD`, `.sidecar`) and from RED's clip-naming
+    convention
+- Suspends a job when one of its volumes is removed, and resumes it automatically
+  when the volume comes back.
+- Writes a per-job transfer log (`wah-transfer-log/1`) that the wildatheart
+  server reconciles against the card manifest.
+
+The SwiftUI "Offload" app that used to live here has been retired. Its last
+version is tagged `v2-gui-final`, and its sources are kept, unbuilt, under
+`Archive/OffloadGUI/`.
 
 ## Requirements
 
 - macOS 14 (Sonoma) or later
-- Swift 6.0.3 toolchain (Xcode 16+, or a standalone `swift` toolchain of that
-  version)
-- No other runtime dependencies — pure SPM, one external package (GRDB.swift)
+- Swift 6.0.3 toolchain
+- One external package (GRDB.swift)
 
 ## Building, testing, running
 
-This is a plain Swift Package Manager project — no Xcode project file, no app
-bundle.
-
 ```sh
-swift build            # build all targets
-swift test             # run the full test suite (LibraryKitTests, CopyEngineKitTests, ThumbnailKitTests)
-swift run Offload      # launch the app
+swift build --product wah-copyd     # .build/debug/wah-copyd
+swift test                          # all suites, including CopydCoreTests
+swift build -c release --product wah-copyd   # what the launcher bundles
 ```
 
-`swift run` launches a bare, unsandboxed executable (there's no `.app` bundle or
-code signing in v1 — see Limitations below), so the very first thing the app does
-on launch is force itself into the foreground (`NSApplication.setActivationPolicy`
-+ `activate`) since a bare executable otherwise never gets a key window.
+```
+wah-copyd [--home <dir>] [--spool <dir>] [--ffprobe <path>] [--no-volume-watch] [--version]
+```
+
+| Path | Default |
+|---|---|
+| `--home` | `~/Library/Application Support/WildAtHeart/copyd` |
+| `--spool` | `<home>/../transfer-spool` |
+
+The home folder holds:
+
+- `copyd.offloadlib/`: the SQLite library (queue, tasks, hashes, job refs)
+- `transfer-logs/<jobId>.ndjson`
+- `manifests/<scanId>.ndjson`
+
+The helper exits on the `shutdown` command, when stdin closes (the launcher went
+away) or on SIGTERM/SIGINT. Before exiting it pauses every running or queued job
+so it can be resumed later.
+
+## Releasing
+
+A release is a universal (arm64 + x86_64) `wah-copyd` plus the bundled LGPL
+ffprobe (`scripts/ffprobe`), packaged for the launcher:
+
+| Asset | Contents |
+|---|---|
+| `wah-copyd-<version>.zip` | `bin/wah-copyd`, `bin/ffprobe`, `licenses/` (LGPL text, FFmpeg notice, source offer, `build-ffprobe.sh`, GRDB and xxHash licences), `release.json` |
+| `wah-copyd-<version>.zip.sha256` | `<hex>  <name>` |
+| `release.json` | `{"min_server_api": "1.0", "version", "protocol": "wah-copyd/1", "ffmpeg", "commit", "signed"}` |
+| `ffmpeg-<x.y.z>.tar.xz` | the unmodified FFmpeg source ffprobe was built from (LGPL 2.1 §6) |
+
+This is the shape `wah-server software sync` reads (one `.zip`, its
+`.zip.sha256`, optional `release.json`).
+
+**Build locally** (bash 3.2 is fine; output in `.build/dist/`):
+
+```sh
+scripts/release/build-release.sh 0.2.0          # or no argument on a v* tag
+CODESIGN_IDENTITY="Developer ID Application: …" scripts/release/build-release.sh 0.2.0
+```
+
+The version must equal `CopydVersion.current` (what `wah-copyd --version`
+reports); the script fails otherwise. ffprobe is reused from `.build/ffprobe`
+when it was built for the pinned FFmpeg version, otherwise
+`scripts/ffprobe/build-ffprobe.sh` runs (a few minutes). Without
+`CODESIGN_IDENTITY` the binaries are unsigned, with a warning. With it they
+are signed with the hardened runtime, and the zip is notarized when
+`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` are set too.
+
+**Cut a release** (maintainer only; Claude does this only when asked):
+
+1. In a PR, bump `CopydVersion.current` in `Sources/CopydCore/EventSpool.swift`. Merge it.
+2. Tag the merge commit on the default branch and push the tag:
+   `git tag -a v0.2.0 -m "wah-copyd 0.2.0" && git push origin v0.2.0`.
+3. `.github/workflows/release.yml` checks the tag is on the default branch,
+   runs the tests, builds with the script (signing and notarizing only if
+   the secrets below exist) and creates a **draft** GitHub Release with the
+   four assets.
+4. Check the draft, then publish it. Drafts are invisible to the launcher
+   build and to `software sync`.
+
+Repository secrets (all optional; same names as the launcher):
+`MAC_CERT_P12_BASE64` + `MAC_CERT_PASSWORD` (Developer ID Application
+certificate, base64 `.p12`) for signing, and `APPLE_ID`,
+`APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for notarization.
+
+CI (`.github/workflows/ci.yml`) runs `swift build` and `swift test` on every
+PR and on pushes to the default branch.
+
+## Protocol (`wah-copyd/1`)
+
+One JSON object per line, in both directions.
+
+```jsonc
+// request
+{"id": 7, "cmd": "startJob", "params": {...}}
+// response (exactly one per request, same id)
+{"id": 7, "ok": true, "result": {...}}
+{"id": 7, "ok": false, "error": {"code": "bad_request|unknown_command|not_found|invalid_state|failed", "message": "..."}}
+// event (unsolicited, no id)
+{"event": "progress", "jobId": "...", "bytesDone": 123, "filesDone": 4, "externalRef": "..."}
+```
+
+Requests are handled concurrently, so match responses to requests by `id`.
+
+### Commands
+
+| cmd | params | result |
+|---|---|---|
+| `hello` | none | protocol, version, home, spool, pid, supported hash algorithms |
+| `status` | none | queue order, active jobs, number of spool files waiting |
+| `scan` | `source`, `filter?` | summary: `fileCount`, `totalBytes`, `clipCount`, `vendor`, `reelName`, `isCameraCard`, `kinds`, `manifestPath`. The file list stays in the NDJSON manifest; it never goes over the pipe. |
+| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `externalRef?`, `metadata?`, `start?` (default true) | job detail, including destination ids |
+| `pause`, `resume`, `cancel` | `jobId` | job detail |
+| `retry` | `jobId` (a paused, suspended or failed job) | job detail. Only failed and unfinished files run again. |
+| `rerun` | `jobId`, `label?`, `externalRef?`, `start?` | new job with the original job's settings, including its plan targets |
+| `verify` | `jobId` | new job that re-hashes every verified copy the earlier job made |
+| `mhlVerify` | `manifestPath`, `label?` | new job that checks a folder against its ASC-MHL history or an MHL v1 file |
+| `moveJob` | `jobId`, `direction` (`up`, `down`) | queue order |
+| `jobs` | `limit?` | recent jobs |
+| `job` | `jobId` | job detail |
+| `transferLog` | `jobId` | rewrites the transfer log and returns `transferLogPath` |
+| `probe` | `jobId` | re-probes a finished job's media and returns `metadataPath` plus counts by status |
+| `shutdown` | none | pauses jobs, then exits |
+
+`externalRef` is the client's id for the job (for wildatheart, the server's
+offload uuid). `metadata` is any JSON object. Both are echoed on every event for
+that job.
+
+### Events
+
+| event | when |
+|---|---|
+| `ready` | startup finished. Lists `recoveredJobIds` (found mid-run, left paused) and `requeuedJobIds` (were queued, queued again). |
+| `jobAccepted` | a job was created |
+| `jobState` | a job's state changed (`scheduled`, `running`, `paused`, `suspended`, `cancelled`, `completed`, `failed`). `completed` is sent only after MHL manifests are on disk. |
+| `progress` | at most 4 per second per job, plus one per finished file |
+| `fileFinished` | a file finished a copy and verify attempt. Includes source hashes and each destination's result. On failure it includes `failureKind`: `source_changed`, `source_read_error`, `source_manifest_mismatch`, `source_open_error`, `destination` or `paranoid_mismatch`. `resumedFromOffset` is set if the file continued from a checkpoint, and `notes` explains a rejected checkpoint. |
+| `jobCompleted` | a completed or failed job's transfer log is written (`transferLogPath`) |
+| `metadataReady` | clip metadata for a finished offload/index job is written (`metadataPath`, `counts`) |
+| `memoryPressure` | the buffer budget shrank or recovered (`level`: `normal`, `warning`, `critical`) |
+| `volumeRemoved` | a running job's volume unmounted; the job is suspended |
+| `autoResumed` | a suspended job's volumes are all back; the job was resumed |
+| `shutdown`, `fatal`, `internalError` | lifecycle and diagnostics |
+
+### Server spool
+
+The helper writes events that the wildatheart server must receive to the spool
+folder itself, as `<epoch-ms>-<spool_id>.json`, so they survive a launcher crash:
+
+- `job.accepted`
+- `job.state`
+- `job.completed` (with `transferLogPath`)
+- `file.failed`
+- `volume.removed`
+- `metadata.ready` (with `metadataPath`)
+
+The launcher's spool sender POSTs them to `/hooks/transfer/events` in order and
+deletes each file after a 2xx response.
+
+### Transfer log (`wah-transfer-log/1`)
+
+NDJSON:
+
+1. A header: job, source, hash algorithms, verify mode, destinations, `externalRef`.
+2. One line per file:
+   `{"path", "size", "state", "attempt", "source": {algo: hash}, "destinations": {destId: {"state", "xxh64"}}, "error"?, "failureKind"?}`
+3. A footer: `{"summary": {"files", "done", "failed", "pending", "bytesDone"}}`
+
+It is written from a database cursor, so memory use doesn't depend on how many
+files the job has.
+
+### Copy plans
+
+The whole source is always **registered**: every file gets a library row.
+A plan then decides what is copied and where. The wildatheart server builds
+the plan per clip from its copy rules, and the launcher writes it to an NDJSON
+file and passes `planPath` to `startJob`:
+
+```jsonc
+{"path": "A001_C001.RDC/A001_C001_001.R3D", "action": "copy", "targetFolder": "Footage/D03/A/A001"}
+{"path": "SOUND/a.WAV", "action": "copy", "target": "Audio/Podcast/D03/SOUND/a.WAV"}   // same thing, as a full target
+{"path": "DCIM/1.JPG", "action": "skip"}
+```
+
+**`action`:**
+- `copy`: written to `<destination root>/<targetFolder>/<path>`, so the card's
+  folder structure stays intact under the target folder.
+- `skip`: registered only.
+- `in_place`: becomes a hash-only task, but only in an `index` job.
+
+**Other rules:**
+- A file missing from the plan is registered only, and is counted as
+  `unplannedFiles`.
+- Lines without `path` are ignored. A bad action or target folder (absolute,
+  `..`, empty segments) rejects the whole `startJob`.
+- The plan is loaded into the database and looked up one folder at a time, so
+  plan size doesn't affect memory.
+
+**What changes for a planned job:**
+- `startJob` returns
+  `plan: {entries, registeredFiles, taskFiles, notCopied, unplannedFiles, …}`.
+- Transfer-log lines carry `target`.
+- Each target folder gets its own ASC-MHL history (`<targetFolder>/ascmhl`),
+  with paths relative to that folder.
+
+### Clip metadata (`wah-metadata/1`)
+
+Written to `<home>/metadata/<jobId>.ndjson` after every offload or index
+job. The launcher uploads it to the server's
+`POST /offloads/{uuid}/clip-metadata`.
+
+**What gets probed** (on the first verified destination, so the card can
+already be ejected):
+- every video and audio file
+- a RED clip once: its first `.R3D` segment, recorded with the segment count
+- an image sequence once: its first frame, recorded with the frame range
+- standalone stills, but only their image header (no ffprobe run per photo)
+
+At most 2 ffprobe processes run at a time, each with a 30 s timeout.
+
+**File layout:** a header line, one line per record, and a summary line.
+
+```jsonc
+{"path": "A001_C002.RDC/A001_C002_001.R3D", "clip": "A001_C002", "format": "r3d",
+ "status": "extracted|partial|unsupported|failed", "source": "wah_probe|header|image_header",
+ "fields": {"codec", "codecTag", "profile", "width", "height", "fps": "24000/1001", "durationSeconds",
+            "durationFrames", "startTimecode", "audioCodec", "audioChannels", "audioSampleRate",
+            "cameraModel", "cameraSerial", "reelName"},
+ "segments"?: 3, "sequence"?: {"frames", "firstFrame", "lastFrame"}, "sidecar"?: {...}, "error"?: "..."}
+```
+
+**`format`** comes from the file's own bytes:
+
+| Kind | Formats |
+|---|---|
+| Video and RAW | `r3d`, `braw`, `crm`, `quicktime`, `mp4`, `mxf`, `arriraw` |
+| Audio | `wav`, `aiff`, `mp3`, `flac` |
+| Stills and frames | `dng`, `tiff`, `exr`, `dpx`, `jpeg`, `png`, `heic` |
+| Not recognised | `unknown` |
+
+**`status`:**
+- `extracted`: measured technical metadata (from ffprobe or an image header)
+- `partial`: only fields from sidecars or the clip name
+- `unsupported`: a RAW or unknown format that nothing could read
+- `failed`: a normal format that didn't probe
+
+The current R3D binary header isn't publicly documented, so it isn't parsed.
+ffprobe reads original RED ONE (`RED1`) files, and newer RED files get the reel
+from the clip name and any fields found in the `.RMD`. Full RAW metadata will
+come from the vendor SDKs.
+
+**ffprobe** is built by `scripts/ffprobe/build-ffprobe.sh` (see its README).
+The helper looks for it in this order:
+1. `--ffprobe`
+2. next to the `wah-copyd` executable (how the launcher bundles it)
+3. `.build/ffprobe/ffprobe` (development)
+4. `PATH`
+
+Without it, video and audio records are `failed` with
+`error: "ffprobe not available"`.
+
+> The sections below describe the engine and library format inherited from the
+> Offload app. Where they mention UI, they refer to the archived GUI.
 
 ## Library bundle format
 

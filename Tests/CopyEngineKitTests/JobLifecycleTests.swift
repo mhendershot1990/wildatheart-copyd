@@ -125,7 +125,7 @@ final class JobLifecycleTests: XCTestCase {
         )
 
         try await engine.start(jobId: jobId)
-        gate.reached.wait()
+        await gate.reached.waitAsync()
 
         let pauseTask = Task { await engine.pause(jobId: jobId) }
         gate.release.signal()
@@ -217,7 +217,7 @@ final class JobLifecycleTests: XCTestCase {
         )
 
         try await engine.start(jobId: jobId)
-        gate.reached.wait()
+        await gate.reached.waitAsync()
 
         let cancelTask = Task { await engine.cancel(jobId: jobId) }
         gate.release.signal()
@@ -284,7 +284,7 @@ final class JobLifecycleTests: XCTestCase {
         )
 
         try await engine.start(jobId: jobId)
-        gate.reached.wait()
+        await gate.reached.waitAsync()
 
         let pauseTask = Task { await engine.pause(jobId: jobId) }
         gate.release.signal()
@@ -376,7 +376,7 @@ final class JobLifecycleTests: XCTestCase {
         )
 
         try await engine.start(jobId: jobId)
-        gate.reached.wait()
+        await gate.reached.waitAsync()
 
         let pauseTask = Task { await engine.pause(jobId: jobId) }
         gate.release.signal()
@@ -467,7 +467,7 @@ final class JobLifecycleTests: XCTestCase {
         )
 
         try await engine.start(jobId: jobId)
-        gate.reached.wait()
+        await gate.reached.waitAsync()
 
         let suspendTask = Task { await engine.suspendForVolumeLoss(jobId: jobId) }
         gate.release.signal()
@@ -544,7 +544,7 @@ final class JobLifecycleTests: XCTestCase {
         try await engine.start(jobId: jobIdA)
         try await engine.start(jobId: jobIdB)
 
-        gate.reached.wait() // job A is now blocked mid-copy of its only file.
+        await gate.reached.waitAsync() // job A is now blocked mid-copy of its only file.
 
         guard let jobARunning = try job(jobIdA, in: bundle) else { return XCTFail("job A vanished") }
         XCTAssertEqual(jobARunning.state, .running)

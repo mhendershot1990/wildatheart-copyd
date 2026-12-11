@@ -1,0 +1,351 @@
+import CopyEngineKit
+import CopydCore
+import Foundation
+import LibraryKit
+import XCTest
+
+final class CopydServerTests: XCTestCase {
+    private var fixture: CopydFixture!
+
+    override func setUpWithError() throws {
+        fixture = try CopydFixture()
+    }
+
+    override func tearDown() {
+        fixture.cleanup()
+    }
+
+    private func openServer(_ collector: LineCollector, config: CopyEngineConfig = CopyEngineConfig()) async throws -> CopydServer {
+        let server = try CopydServer.open(home: fixture.home, out: collector.writer, config: config)
+        try await server.startup(watchVolumes: false)
+        return server
+    }
+
+    private func spoolTypes() throws -> [String] {
+        try EventSpool(directory: fixture.home.spool).pending().map { url in
+            let object = try JSONLine.decode(String(contentsOf: url, encoding: .utf8))
+            return object["type"] as? String ?? "?"
+        }
+    }
+
+    // MARK: - Protocol basics
+
+    func testHelloUnknownCommandAndBadJSON() async throws {
+        let collector = LineCollector()
+        let server = try await openServer(collector)
+        XCTAssertEqual(collector.events("ready").first?["protocol"] as? String, "wah-copyd/1")
+
+        let hello = try await server.request(collector, id: "h", cmd: "hello")
+        XCTAssertTrue(hello.ok)
+        XCTAssertEqual(hello.result["protocol"] as? String, CopydVersion.protocolVersion)
+
+        let unknown = try await server.request(collector, id: "u", cmd: "frobnicate")
+        XCTAssertFalse(unknown.ok)
+        XCTAssertEqual((unknown["error"] as? JSONObject)?["code"] as? String, "unknown_command")
+
+        await server.handle(line: "not json")
+        let bad = try await collector.waitFor { ($0["error"] as? JSONObject)?["code"] as? String == "bad_request" }
+        XCTAssertTrue(bad["id"] is NSNull)
+
+        let missing = try await server.request(collector, id: "m", cmd: "startJob", params: ["label": "x"])
+        XCTAssertEqual((missing["error"] as? JSONObject)?["code"] as? String, "bad_request")
+    }
+
+    // MARK: - Scan
+
+    func testScanWritesManifestAndReturnsOnlySummary() async throws {
+        let collector = LineCollector()
+        let server = try await openServer(collector)
+        let response = try await server.request(collector, id: "s", cmd: "scan", params: ["source": fixture.card.path])
+        let result = response.result
+        XCTAssertEqual(result["fileCount"] as? Int, 4)
+        XCTAssertEqual(result["vendor"] as? String, "red")
+        XCTAssertEqual(result["clipCount"] as? Int, 1)
+        XCTAssertNil(result["files"], "the file list must stay on disk, not go over the pipe")
+
+        let manifest = try String(contentsOfFile: try XCTUnwrap(result["manifestPath"] as? String), encoding: .utf8)
+        let lines = try manifest.split(separator: "\n").map { try JSONLine.decode(String($0)) }
+        XCTAssertEqual(lines.first?["schema"] as? String, CopydVersion.manifestSchema)
+        XCTAssertEqual(lines.count, 1 + 4 + 1)
+        XCTAssertEqual(lines[1]["path"] as? String, "A001_C001.RDC/A001_C001.RMD")
+        XCTAssertEqual(lines[2]["clip"] as? String, "A001_C001")
+    }
+
+    // MARK: - Offload end to end
+
+    func testOffloadCompletesWritesTransferLogAndSpools() async throws {
+        let collector = LineCollector()
+        let server = try await openServer(collector)
+        let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": fixture.card.path,
+            "destinations": [fixture.destination("nas"), fixture.destination("shuttle")],
+            "label": "A001",
+            "externalRef": "offload-uuid-1",
+            "metadata": ["roll": "A001"],
+            "hashAlgos": ["md5"],
+        ])
+        XCTAssertTrue(started.ok, "\(started)")
+        let jobId = try XCTUnwrap(started.result["jobId"] as? String)
+        XCTAssertEqual((started.result["destinations"] as? [JSONObject])?.count, 2)
+
+        let completed = try await collector.waitFor { $0["event"] as? String == "jobCompleted" }
+        XCTAssertEqual(completed["state"] as? String, "completed")
+        XCTAssertEqual(completed["externalRef"] as? String, "offload-uuid-1")
+        XCTAssertEqual((completed["metadata"] as? JSONObject)?["roll"] as? String, "A001")
+
+        // Every file reached both destinations, and progress was reported.
+        for dest in ["nas", "shuttle"] {
+            let copied = fixture.root.appendingPathComponent("\(dest)/A001/A001_C001.RDC/A001_C001_002.R3D")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: copied.path))
+        }
+        XCTAssertEqual(collector.events("fileFinished").count, 4)
+        let lastProgress = try XCTUnwrap(collector.events("progress").last)
+        XCTAssertEqual(lastProgress["filesDone"] as? Int, 4)
+
+        // Transfer log: header, one line per file with both destinations verified, footer.
+        let logPath = try XCTUnwrap(completed["transferLogPath"] as? String)
+        let lines = try String(contentsOfFile: logPath, encoding: .utf8)
+            .split(separator: "\n").map { try JSONLine.decode(String($0)) }
+        XCTAssertEqual(lines.first?["schema"] as? String, "wah-transfer-log/1")
+        XCTAssertEqual(lines.first?["externalRef"] as? String, "offload-uuid-1")
+        XCTAssertEqual(lines.count, 6)
+        for fileLine in lines[1...4] {
+            XCTAssertEqual(fileLine["state"] as? String, "done")
+            let source = try XCTUnwrap(fileLine["source"] as? JSONObject)
+            XCTAssertNotNil(source["xxh64"])
+            XCTAssertNotNil(source["md5"])
+            let dests = try XCTUnwrap(fileLine["destinations"] as? [String: JSONObject])
+            XCTAssertEqual(dests.count, 2)
+            XCTAssertTrue(dests.values.allSatisfy { $0["state"] as? String == "verified" && $0["xxh64"] as? String == source["xxh64"] as? String })
+        }
+        XCTAssertEqual((lines.last?["summary"] as? JSONObject)?["done"] as? Int, 4)
+
+        // The metadata probe runs after the transfer log; its file is spooled last.
+        try await collector.waitFor { $0["event"] as? String == "metadataReady" }
+        XCTAssertEqual(try spoolTypes(), ["job.accepted", "job.state", "job.completed", "metadata.ready"])
+
+        let detail = try await server.request(collector, id: "2", cmd: "job", params: ["jobId": jobId])
+        XCTAssertEqual(detail.result["filesDone"] as? Int, 4)
+    }
+
+    // MARK: - Durable queue
+
+    func testScheduledJobSurvivesRestart() async throws {
+        let first = LineCollector()
+        var server: CopydServer? = try await openServer(first)
+        let created = try await server!.request(first, id: "1", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.destination("nas")],
+            "label": "A001", "start": false,
+        ])
+        let jobId = try XCTUnwrap(created.result["jobId"] as? String)
+        XCTAssertEqual(created.result["state"] as? String, "scheduled")
+        server = nil  // "process exits" with the job still queued
+
+        let second = LineCollector()
+        let restarted = try await openServer(second)
+        let ready = try XCTUnwrap(second.events("ready").first)
+        XCTAssertEqual(ready["requeuedJobIds"] as? [String], [jobId])
+        let done = try await second.waitFor { $0["event"] as? String == "jobCompleted" }
+        XCTAssertEqual(done["state"] as? String, "completed")
+        _ = restarted
+    }
+
+    // MARK: - Retry / rerun
+
+    func testRetryRecoversAFailedJobAndOnlyRecopiesFailures() async throws {
+        let failOnce = FailOnce(matching: "A001_C001_002.R3D")
+        var config = CopyEngineConfig()
+        config.destinationWriteFailureHook = { failOnce.shouldFail($0) }
+        let collector = LineCollector()
+        let server = try await openServer(collector, config: config)
+
+        let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.destination("nas")],
+            "label": "A001", "maxRetries": 1,
+        ])
+        let jobId = try XCTUnwrap(started.result["jobId"] as? String)
+        let failed = try await collector.waitFor { $0["event"] as? String == "jobCompleted" }
+        XCTAssertEqual(failed["state"] as? String, "failed")
+        XCTAssertTrue(try spoolTypes().contains("file.failed"))
+
+        let finishedBefore = collector.events("fileFinished").count
+        let retried = try await server.request(collector, id: "2", cmd: "retry", params: ["jobId": jobId])
+        XCTAssertTrue(retried.ok, "\(retried)")
+        try await collector.waitFor { $0["event"] as? String == "jobCompleted" && $0["state"] as? String == "completed" }
+        let retriedFiles = collector.events("fileFinished").dropFirst(finishedBefore).compactMap { $0["path"] as? String }
+        XCTAssertEqual(retriedFiles, ["A001_C001.RDC/A001_C001_002.R3D"])
+    }
+
+    func testRerunKeepsOriginalSettings() async throws {
+        let collector = LineCollector()
+        let server = try await openServer(collector)
+        let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.destination("nas")],
+            "label": "A001", "hashAlgos": ["sha256", "c4"], "verifyMode": "paranoid", "maxRetries": 3,
+            "preserveAttributes": "full", "filter": ["exclude": ["*.RMD"]], "externalRef": "off-1",
+        ])
+        let originalId = try XCTUnwrap(started.result["jobId"] as? String)
+        try await collector.waitFor { $0["event"] as? String == "jobCompleted" && $0["jobId"] as? String == originalId }
+
+        let rerun = try await server.request(collector, id: "2", cmd: "rerun", params: ["jobId": originalId, "start": false])
+        let result = rerun.result
+        XCTAssertNotEqual(result["jobId"] as? String, originalId)
+        XCTAssertEqual(result["hashAlgos"] as? [String], ["xxh64", "sha256", "c4"])
+        XCTAssertEqual(result["verifyMode"] as? String, "paranoid")
+        XCTAssertEqual(result["maxRetries"] as? Int, 3)
+        XCTAssertEqual(result["filesTotal"] as? Int, 3, "the *.RMD exclude filter must carry over")
+        XCTAssertEqual(result["externalRef"] as? String, "off-1")
+    }
+
+    // MARK: - Pause / resume
+
+    func testPauseThenResumeCompletes() async throws {
+        let gate = ChunkGate()
+        var config = CopyEngineConfig(chunkSize: 4096, maxConcurrentFiles: 1)
+        config.onChunk = { gate.wait() }
+        let collector = LineCollector()
+        let server = try await openServer(collector, config: config)
+
+        let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001",
+        ])
+        let jobId = try XCTUnwrap(started.result["jobId"] as? String)
+        try await collector.waitFor { $0["event"] as? String == "jobState" && $0["state"] as? String == "running" }
+
+        async let paused = server.request(collector, id: "p", cmd: "pause", params: ["jobId": jobId])
+        try await Task.sleep(nanoseconds: 50_000_000)
+        gate.open()
+        let pauseResponse = try await paused
+        XCTAssertEqual(pauseResponse.result["state"] as? String, "paused")
+        XCTAssertTrue(try spoolTypes().contains("job.state"))
+
+        let resumed = try await server.request(collector, id: "r", cmd: "resume", params: ["jobId": jobId])
+        XCTAssertTrue(resumed.ok)
+        let done = try await collector.waitFor { $0["event"] as? String == "jobCompleted" }
+        XCTAssertEqual(done["state"] as? String, "completed")
+        XCTAssertEqual(done["filesDone"] as? Int, 4)
+    }
+}
+
+/// Fails the first destination write whose path ends with `suffix`.
+final class FailOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private let suffix: String
+    private var fired = false
+
+    init(matching suffix: String) {
+        self.suffix = suffix
+    }
+
+    func shouldFail(_ url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !fired, url.path.hasSuffix(suffix) else { return false }
+        fired = true
+        return true
+    }
+}
+
+/// Blocks copy threads at chunk boundaries until opened (so a pause lands mid-job).
+final class ChunkGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isOpen = false
+
+    func wait() {
+        condition.lock()
+        while !isOpen { condition.wait() }
+        condition.unlock()
+    }
+
+    func open() {
+        condition.lock()
+        isOpen = true
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
+// MARK: - Copy plans through wah-copyd
+
+final class CopydPlanTests: XCTestCase {
+    private var fixture: CopydFixture!
+
+    override func setUpWithError() throws {
+        fixture = try CopydFixture()
+    }
+
+    override func tearDown() {
+        fixture.cleanup()
+    }
+
+    private func writePlan(_ lines: [JSONObject]) throws -> String {
+        let url = fixture.root.appendingPathComponent("plan-\(UUID().uuidString).ndjson")
+        try Data((lines.map { JSONLine.encode($0) }.joined(separator: "\n") + "\n").utf8).write(to: url)
+        return url.path
+    }
+
+    func testPlannedOffloadReportsPlanAndTargetsInTransferLog() async throws {
+        let collector = LineCollector()
+        let server = try CopydServer.open(home: fixture.home, out: collector.writer, ffprobe: nil)
+        try await server.startup(watchVolumes: false)
+        let planPath = try writePlan([
+            ["schema": "wah-plan/1"],  // non-entry lines are ignored
+            ["path": "A001_C001.RDC/A001_C001_001.R3D", "action": "copy", "targetFolder": "Footage/D01/A/A001"],
+            ["path": "A001_C001.RDC/A001_C001_002.R3D", "action": "copy",
+             "target": "Footage/D01/A/A001/A001_C001.RDC/A001_C001_002.R3D"],
+            ["path": "A001_C001.RDC/A001_C001_003.R3D", "action": "copy", "targetFolder": "Footage/D01/A/A001"],
+            ["path": "A001_C001.RDC/A001_C001.RMD", "action": "skip"],
+        ])
+        let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001",
+            "planPath": planPath,
+        ])
+        XCTAssertTrue(started.ok, "\(started)")
+        let plan = try XCTUnwrap(started.result["plan"] as? JSONObject)
+        XCTAssertEqual(plan["entries"] as? Int, 4)
+        XCTAssertEqual(plan["registeredFiles"] as? Int, 4)
+        XCTAssertEqual(plan["taskFiles"] as? Int, 3)
+        XCTAssertEqual(plan["notCopied"] as? Int, 1)
+        XCTAssertEqual(plan["unplannedFiles"] as? Int, 0)
+
+        let completed = try await collector.waitFor { $0["event"] as? String == "jobCompleted" }
+        XCTAssertEqual(completed["state"] as? String, "completed")
+        let copied = fixture.root.appendingPathComponent("nas/A001/Footage/D01/A/A001/A001_C001.RDC/A001_C001_002.R3D")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copied.path))
+
+        let lines = try String(contentsOfFile: try XCTUnwrap(completed["transferLogPath"] as? String), encoding: .utf8)
+            .split(separator: "\n").map { try JSONLine.decode(String($0)) }
+        let targets = lines.compactMap { $0["target"] as? String }
+        XCTAssertEqual(targets.count, 3)
+        XCTAssertTrue(targets.allSatisfy { $0.hasPrefix("Footage/D01/A/A001/A001_C001.RDC/") })
+
+        // Re-run keeps the original job's targets and skips.
+        let jobId = try XCTUnwrap(started.result["jobId"] as? String)
+        let rerun = try await server.request(collector, id: "2", cmd: "rerun", params: ["jobId": jobId, "start": false])
+        XCTAssertEqual(rerun.result["filesTotal"] as? Int, 3)
+        let rerunId = try XCTUnwrap(rerun.result["jobId"] as? String)
+        let bases = try await server.bundle.dbPool.read { db in
+            try String?.fetchAll(db, sql: "SELECT targetBase FROM copyTask WHERE jobId = ?", arguments: [rerunId])
+        }
+        XCTAssertEqual(Set(bases), [Optional("Footage/D01/A/A001")])
+    }
+
+    func testMalformedPlanIsRejected() async throws {
+        let collector = LineCollector()
+        let server = try CopydServer.open(home: fixture.home, out: collector.writer, ffprobe: nil)
+        try await server.startup(watchVolumes: false)
+        for (line, expected) in [
+            (["path": "x.R3D", "action": "teleport"] as JSONObject, "unknown action"),
+            (["path": "x.R3D", "action": "copy", "targetFolder": "../escape"], "invalid target folder"),
+            (["path": "x.R3D", "action": "copy", "target": "Footage/other.R3D"], "must end with"),
+        ] {
+            let response = try await server.request(collector, id: UUID().uuidString, cmd: "startJob", params: [
+                "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001",
+                "planPath": try writePlan([line]),
+            ])
+            let error = try XCTUnwrap(response["error"] as? JSONObject)
+            XCTAssertEqual(error["code"] as? String, "bad_request")
+            XCTAssertTrue((error["message"] as? String ?? "").contains(expected), "\(error)")
+        }
+    }
+}
