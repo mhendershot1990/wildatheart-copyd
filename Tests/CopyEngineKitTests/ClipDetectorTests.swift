@@ -93,6 +93,19 @@ final class ClipDetectorTests: XCTestCase {
         XCTAssertTrue(ClipDetector.detect(files: files).isEmpty)
     }
 
+    func testSeparatedPhotoAudioAndVideoCountersAreNotSequences() {
+        let files = (1...3).map { makeScannedFile(relativePath: "DCIM/DSC_000\($0).JPG") }
+            + (1...3).map { makeScannedFile(relativePath: "DCIM/IMG.000\($0).HEIC") }
+            + (1...3).map { makeScannedFile(relativePath: "SOUND/take_00\($0).WAV", mediaKind: .audio) }
+            + (1...3).map { makeScannedFile(relativePath: "CLIPS/clip_00\($0).MXF", mediaKind: .video) }
+        XCTAssertTrue(ClipDetector.detect(files: files).isEmpty)
+    }
+
+    func testAppleDoubleFilesAreNotFrames() {
+        let files = (1...3).map { makeScannedFile(relativePath: "seq/._shot.000\($0).exr") }
+        XCTAssertTrue(ClipDetector.detect(files: files).isEmpty)
+    }
+
     func testDifferentSeparatorsDoNotMerge() {
         let files = (1...3).map { makeScannedFile(relativePath: "seq/shot.000\($0).exr") }
             + (1...3).map { makeScannedFile(relativePath: "seq/shot]000\($0).exr") }

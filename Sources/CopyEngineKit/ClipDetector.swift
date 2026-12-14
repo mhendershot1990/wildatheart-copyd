@@ -61,6 +61,13 @@ public enum ClipDetector {
     /// "clip".
     private static let minimumSequenceFrameCount = 3
 
+    // The patterns and rules below mirror the wildatheart server's
+    // `clip_grouping/sequences.py` exactly (DOTTED, ANY_SEPARATOR,
+    // RANGE_TOKEN, FRAME_EXTENSIONS, MIN_FRAMES). The metadata records
+    // wah-copyd uploads (first frame + `sequence`) are matched to the
+    // server's clips, so any difference here shows up as failed metadata.
+    // `[0-9]` rather than `\d`: `\d` also matches non-ASCII digits.
+
     /// Matches `<base>[._]<digits>` against a filename's stem (extension
     /// already stripped by the caller). The trailing `$` anchors the digit
     /// run to the very end of the stem, so there's exactly one valid split
@@ -69,29 +76,30 @@ public enum ClipDetector {
         // A hand-verified literal pattern; failing to compile would be a
         // programmer error, not a runtime condition.
         // swiftlint:disable:next force_try
-        try! NSRegularExpression(pattern: "^(.+)[._](\\d+)$")
+        try! NSRegularExpression(pattern: "^(.+)[._]([0-9]+)$")
     }()
 
-    /// Looser split for frame formats only: any non-digit character may
-    /// precede the trailing frame number, e.g. a render's
-    /// `C003C002_250110_R25P.[1183404-1183918]01183405.exr` (`]` before the
-    /// digits). The separator stays part of the grouping base.
+    /// Looser split, tried when `sequenceStemPattern` doesn't match: any
+    /// non-digit character may precede the trailing frame number, e.g. a
+    /// render's `C003C002_250110_R25P.[1183404-1183918]01183405.exr` (`]`
+    /// before the digits). The separator stays part of the grouping base.
     private static let frameStemPattern: NSRegularExpression = {
         // swiftlint:disable:next force_try
-        try! NSRegularExpression(pattern: "^(.*\\D)(\\d+)$")
+        try! NSRegularExpression(pattern: "^(.*[^0-9])([0-9]+)$")
     }()
 
     /// A `.[first-last]` (or `_[first-last]`) frame-range token at the end of
     /// a base, stripped from the clip's display name.
     private static let rangeTokenPattern: NSRegularExpression = {
         // swiftlint:disable:next force_try
-        try! NSRegularExpression(pattern: "[._ -]?\\[\\d+-\\d+\\]$")
+        try! NSRegularExpression(pattern: "[._ -]?\\[[0-9]+-[0-9]+\\]$")
     }()
 
     /// Extensions of single-frame image formats that come in sequences. Only
-    /// these get the looser `frameStemPattern`: for video, audio or camera
-    /// stills (`C0001.MP4`, `DSC01234.JPG`) a bare trailing number is a clip
-    /// or photo counter, not a frame number.
+    /// these ever form a sequence: for video, audio or camera stills
+    /// (`C0001.MP4`, `take_001.WAV`, `DSC_0001.JPG`) a trailing number is a
+    /// clip or photo counter, not a frame number, so each file stays its own
+    /// clip.
     private static let frameExtensions: Set<String> = [
         "exr", "dpx", "cin", "ari", "arx", "dng", "tif", "tiff", "png", "tga",
     ]
@@ -169,6 +177,9 @@ public enum ClipDetector {
 
         for file in files {
             guard !claimed.contains(file.relativePath), !file.ext.isEmpty else { continue }
+            // AppleDouble `._name.0001.exr` files are system clutter (the
+            // server's `is_system`), never frames.
+            guard !file.fileName.hasPrefix("._") else { continue }
             guard let (base, digits) = parseSequenceStem(fileName: file.fileName, ext: file.ext) else { continue }
             guard let frame = Int(digits) else { continue }
             let key = SequenceKey(
@@ -186,7 +197,7 @@ public enum ClipDetector {
         var clips: [DetectedClip] = []
         for key in groupOrder {
             guard let members = groups[key], members.count >= minimumSequenceFrameCount else { continue }
-            let sortedMembers = members.sorted { $0.frame < $1.frame }
+            let sortedMembers = members.sorted { ($0.frame, $0.relativePath) < ($1.frame, $1.relativePath) }
             let totalBytes = sortedMembers.reduce(Int64(0)) { $0 + $1.sizeBytes }
             clips.append(
                 DetectedClip(
@@ -206,16 +217,14 @@ public enum ClipDetector {
         return clips
     }
 
-    /// Splits a filename's extension-less stem into `(base, digits)`: the
-    /// `<base>.<digits>` / `<base>_<digits>` pattern for any extension, and
-    /// for frame formats (`frameExtensions`) any non-digit character before
-    /// the trailing digit run. `nil` if there's no such split.
+    /// Splits a frame file's extension-less stem into `(base, digits)`: the
+    /// `<base>.<digits>` / `<base>_<digits>` pattern first, else any non-digit
+    /// character before the trailing digit run. `nil` for anything that isn't
+    /// a frame format (`frameExtensions`) or has no such split.
     private static func parseSequenceStem(fileName: String, ext: String) -> (base: String, digits: String)? {
-        guard fileName.count > ext.count + 1 else { return nil }
+        guard frameExtensions.contains(ext.lowercased()), fileName.count > ext.count + 1 else { return nil }
         let stem = String(fileName.dropLast(ext.count + 1))
-        if let split = split(stem, sequenceStemPattern) { return split }
-        guard frameExtensions.contains(ext.lowercased()) else { return nil }
-        return split(stem, frameStemPattern)
+        return split(stem, sequenceStemPattern) ?? split(stem, frameStemPattern)
     }
 
     private static func split(_ stem: String, _ pattern: NSRegularExpression) -> (base: String, digits: String)? {
