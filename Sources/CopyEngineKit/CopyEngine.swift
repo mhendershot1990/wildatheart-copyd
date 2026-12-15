@@ -1706,9 +1706,11 @@ public actor CopyEngine {
             } else {
                 let failedResults = outcome.destinationResults.filter { !$0.verified }
                 let details = failedResults.map { "\($0.rootPath) (\($0.errorMessage ?? "hash mismatch"))" }
-                t.state = .failed
-                t.errorMessage = "verification failed at destination(s): \(details.joined(separator: ", "))"
                 let refusedOnly = !failedResults.isEmpty && failedResults.allSatisfy { $0.failureKind == .targetExists }
+                t.state = .failed
+                t.errorMessage = refusedOnly
+                    ? "not copied, file already exists at destination(s): \(details.joined(separator: ", "))"
+                    : "verification failed at destination(s): \(details.joined(separator: ", "))"
                 t.failureKind = (refusedOnly ? FileFailureKind.targetExists : .destination).rawValue
             }
             try t.update(db)
