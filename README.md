@@ -94,6 +94,7 @@ python3 $T offload /Volumes/A001 --dest /tmp/a/A001 --dest /tmp/b/A001 --hash md
 python3 $T offload /Volumes/A001 --dest … --kill-after-bytes 1G    # crash mid-copy, then:
 python3 $T resume                                                   # resumes mid-file
 python3 $T offload /tmp/card --dest … --modify-source CLIP/x.mov    # source-changed test
+python3 $T offload /Volumes/A001 --dest /tmp/a/A001 --overwrite     # replace files already there
 python3 $T verify <jobId>          # re-hash a job's copies;  verify <dest folder> checks its ascmhl/
 python3 $T report <jobId> --pdf --csv --ale [--next-to-mhl]
 python3 $T plan /Volumes/A001 -o plan.ndjson --skip '*.jpg' --route '*.wav=01_ORIGINALS/AUDIO' \
@@ -177,10 +178,10 @@ Requests are handled concurrently, so match responses to requests by `id`.
 | `hello` | none | protocol, version, home, spool, pid, supported hash algorithms, `reportFormats` |
 | `status` | none | queue order, active jobs, number of spool files waiting |
 | `scan` | `source`, `filter?` | summary: `fileCount`, `totalBytes`, `clipCount`, `vendor`, `reelName`, `isCameraCard`, `kinds`, `manifestPath`. The file list stays in the NDJSON manifest; it never goes over the pipe. |
-| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `externalRef?`, `metadata?`, `reports?` (`["pdf", "csv", "ale"]`, default none; see "Reports"), `start?` (default true) | job detail, including destination ids |
+| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `overwrite?` (default false; see "Existing target files"), `externalRef?`, `metadata?`, `reports?` (`["pdf", "csv", "ale"]`, default none; see "Reports"), `start?` (default true) | job detail, including destination ids |
 | `pause`, `resume`, `cancel` | `jobId` | job detail |
 | `retry` | `jobId` (a paused, suspended or failed job) | job detail. Only failed and unfinished files run again. |
-| `rerun` | `jobId`, `label?`, `externalRef?`, `reports?`, `start?` | new job with the original job's settings, including its plan targets and `reports` |
+| `rerun` | `jobId`, `label?`, `externalRef?`, `reports?`, `overwrite?` (default: the original's), `start?` | new job with the original job's settings, including its plan targets and `reports`. Into the same destinations the original's copies are already there, so without `overwrite` every file is refused (`target_exists`). |
 | `verify` | `jobId` | new job that re-hashes every verified copy the earlier job made |
 | `mhlVerify` | `manifestPath`, `label?` | new job that checks a folder against its ASC-MHL history or an MHL v1 file |
 | `moveJob` | `jobId`, `direction` (`up`, `down`) | queue order |
@@ -203,7 +204,7 @@ that job.
 | `jobAccepted` | a job was created |
 | `jobState` | a job's state changed (`scheduled`, `running`, `paused`, `suspended`, `cancelled`, `completed`, `failed`). `completed` is sent only after MHL manifests are on disk. |
 | `progress` | at most 4 per second per job, plus one per finished file |
-| `fileFinished` | a file finished a copy and verify attempt. Includes source hashes and each destination's result. On failure it includes `failureKind`: `source_changed`, `source_read_error`, `source_manifest_mismatch`, `source_open_error`, `destination` or `paranoid_mismatch`. `resumedFromOffset` is set if the file continued from a checkpoint, and `notes` explains a rejected checkpoint. |
+| `fileFinished` | a file finished a copy and verify attempt. Includes source hashes and each destination's result. On failure it includes `failureKind`: `source_changed`, `source_read_error`, `source_manifest_mismatch`, `source_open_error`, `destination`, `paranoid_mismatch` or `target_exists` (every failed destination already had a file at the target path; see "Existing target files"). `resumedFromOffset` is set if the file continued from a checkpoint, and `notes` explains a rejected checkpoint. |
 | `jobCompleted` | a completed or failed job's transfer log is written (`transferLogPath`) |
 | `metadataReady` | clip metadata for a finished offload/index job is written (`metadataPath`, `counts`) |
 | `reportsReady` | reports were written, by the `report` command (`trigger: "command"`) or automatically after `metadataReady` for a job started with `reports` (`trigger: "jobCompleted"`). Lists every file written; see "Reports". Not spooled. |
@@ -218,6 +219,36 @@ change; the line also has `storeMinReaderLevel`, `helperReaderLevel`,
 `helperVersion`, `setBy` and `unknownMigrations`, and the store is left
 untouched; see "Schema compatibility"), `state_unavailable` (the state
 directory or store can't be opened) or `startup_failed`.
+
+### Existing target files
+
+A file already at a destination's target path is **never replaced unless the
+job was started with `overwrite: true`** (job detail echoes `overwrite`).
+
+- **Default (refuse):** that destination fails for that file with
+  `target exists: <path>` (or `target exists and is a directory: <path>`) and
+  the existing file is not touched. It is checked before anything is written,
+  and again atomically when the copy is renamed into place (`RENAME_EXCL`), so
+  a file that appears mid-copy is refused too. The task's `failureKind` is
+  `target_exists` when that is the only kind of destination failure. Other
+  files keep copying; the job ends `failed`.
+- **`overwrite: true` (safe replace):** at rename time the existing file is
+  renamed aside to `.<name>.wah-replaced-<tag>` in the same folder (`<tag>`:
+  first 8 characters of the task id), the new copy takes its name and is
+  verified. Only once it verifies is the backup deleted. On a verify failure,
+  paranoid source mismatch, pause/cancel during verify, or any other failure,
+  the backup is renamed back over the new copy. Directories are never replaced.
+- **Pause during verify (large files):** the new copy goes back to
+  `<name>.copying` with a full-length checkpoint and the original back to its
+  name. Between runs a destination therefore only ever holds the original plus
+  our partial, never a backup; `resume` re-verifies the partial and replaces
+  the original again (the option is stored with the job).
+- **Crash mid-replace:** a backup can be left behind. Startup recovery puts
+  back every backup belonging to an unfinished task of the job, and each
+  task's next attempt restores its own backup before it starts.
+- **Retries** may replace a copy the same task already verified at that path
+  in an earlier attempt of the same job, without `overwrite`. A copy that
+  fails verification is removed rather than left at the final name.
 
 ### Server spool
 

@@ -461,6 +461,15 @@ enum Migrations {
             try db.execute(sql: "INSERT INTO schemaCompat (id, minReaderLevel, setBy) VALUES (1, 1, 'v10')")
         }
 
+        // wah-copyd: `copyJob.overwrite` — opt-in replacing of files that
+        // already exist at a target path. Additive (NOT NULL with a DEFAULT),
+        // so no reader-level bump: an older helper ignores it.
+        migrator.registerMigration("v11") { db in
+            try db.alter(table: CopyJobRecord.databaseTableName) { t in
+                t.add(column: "overwrite", .boolean).notNull().defaults(to: false)
+            }
+        }
+
         return migrator
     }
 }

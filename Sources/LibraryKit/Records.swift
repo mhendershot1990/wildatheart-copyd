@@ -305,6 +305,12 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
     /// inserting this job's rows in batches. Staging jobs are never queued,
     /// recovered or resumed; leftovers from a crash are deleted at startup.
     public var isStaging: Bool
+    /// wah-copyd (`v11` migration): whether this job may replace files that
+    /// already exist at a target path (safely: the old file is kept aside
+    /// until the new copy verifies). `false` — the default, and what rows
+    /// written by older helpers get — means such a file fails with
+    /// `target_exists` and is left untouched.
+    public var overwrite: Bool
 
     public init(
         id: String,
@@ -328,7 +334,8 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         preserveAttributes: AttributePreservation = .datesPerms,
         filterJSON: String? = nil,
         ejectSourceWhenDone: Bool = false,
-        isStaging: Bool = false
+        isStaging: Bool = false,
+        overwrite: Bool = false
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -352,6 +359,7 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         self.filterJSON = filterJSON
         self.ejectSourceWhenDone = ejectSourceWhenDone
         self.isStaging = isStaging
+        self.overwrite = overwrite
     }
 }
 

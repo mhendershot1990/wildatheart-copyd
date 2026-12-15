@@ -379,9 +379,10 @@ final class V2M8EngineTests: XCTestCase {
             source: layoutA.rootURL, destinations: [sharedDest], label: "A",
             targetFolderId: LibraryBundle.rootFolderID, mode: .offload
         )
+        // Both fixtures share a file name, so B replaces A's copy: opt in.
         let jobIdB = try await engine.createJob(
             source: layoutB.rootURL, destinations: [sharedDest], label: "B",
-            targetFolderId: LibraryBundle.rootFolderID, mode: .offload
+            targetFolderId: LibraryBundle.rootFolderID, mode: .offload, overwrite: true
         )
 
         try await engine.start(jobId: jobIdA)

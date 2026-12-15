@@ -20,6 +20,9 @@ public enum FileFailureKind: String, Sendable, Codable {
     case destination = "destination"
     /// Paranoid mode: the source re-read differs from the first read.
     case paranoidMismatch = "paranoid_mismatch"
+    /// Something already exists at a destination's target path and the job
+    /// didn't opt into `overwrite`; the existing file was left untouched.
+    case targetExists = "target_exists"
 }
 
 /// Identity of a source file as `fstat` sees it. A resume checkpoint is only
