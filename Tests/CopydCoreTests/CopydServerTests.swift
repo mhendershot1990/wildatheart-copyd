@@ -195,6 +195,34 @@ final class CopydServerTests: XCTestCase {
         XCTAssertEqual(result["maxRetries"] as? Int, 3)
         XCTAssertEqual(result["filesTotal"] as? Int, 3, "the *.RMD exclude filter must carry over")
         XCTAssertEqual(result["externalRef"] as? String, "off-1")
+        XCTAssertEqual(result["overwrite"] as? Bool, false)
+    }
+
+    /// `overwrite` is off unless asked for: a second job into the same
+    /// destination is refused per file (`target_exists`), with it the copies
+    /// are replaced.
+    func testStartJobOverwriteOption() async throws {
+        let collector = LineCollector()
+        let server = try await openServer(collector)
+        let params: JSONObject = ["source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001"]
+        func run(_ id: String, _ extra: JSONObject) async throws -> (accepted: JSONObject, finished: [JSONObject]) {
+            let started = try await server.request(collector, id: id, cmd: "startJob", params: params.merging(extra) { $1 })
+            let jobId = try XCTUnwrap(started.result["jobId"] as? String)
+            try await collector.waitFor {
+                ["jobCompleted", "jobFailed"].contains($0["event"] as? String) && $0["jobId"] as? String == jobId
+            }
+            return (started.result, collector.events("fileFinished").filter { $0["jobId"] as? String == jobId })
+        }
+
+        let first = try await run("1", [:])
+        XCTAssertEqual(first.accepted["overwrite"] as? Bool, false)
+        let refused = try await run("2", [:])
+        XCTAssertFalse(refused.finished.isEmpty)
+        XCTAssertTrue(refused.finished.allSatisfy { $0["failureKind"] as? String == "target_exists" })
+        let replaced = try await run("3", ["overwrite": true])
+        XCTAssertEqual(replaced.accepted["overwrite"] as? Bool, true)
+        XCTAssertFalse(replaced.finished.isEmpty)
+        XCTAssertTrue(replaced.finished.allSatisfy { $0["success"] as? Bool == true })
     }
 
     // MARK: - Pause / resume

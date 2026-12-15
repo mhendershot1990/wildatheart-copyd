@@ -76,6 +76,9 @@ extension CopydServer {
         let preserveAttributes: AttributePreservation = try params.enumValue("preserveAttributes", default: .datesPerms)
         let filter = try Self.parseFilter(params.object("filter"))
         let eject = params.bool("ejectSourceWhenDone", default: false)
+        // Files already at a target path are refused (`target_exists`) unless
+        // the client explicitly opts in; replacing is verify-then-swap safe.
+        let overwrite = params.bool("overwrite", default: false)
         let reportFormats = try Self.reportFormats(params, key: "reports", fallback: [])
 
         // Copy plan (optional): loaded into the plan table, looked up per
@@ -102,7 +105,8 @@ extension CopydServer {
             preserveAttributes: preserveAttributes,
             filter: filter,
             ejectSourceWhenDone: eject,
-            plan: planSource
+            plan: planSource,
+            overwrite: overwrite
             )
         }.value
         try saveRef(jobId: jobId, params: params)
@@ -158,6 +162,9 @@ extension CopydServer {
         let reportFormats = try Self.reportFormats(params, key: "reports", fallback: reportStore.formats(jobId: original.id))
         let engine = engine
         let label = params.optionalString("label") ?? original.label
+        // A re-run into the same destinations finds the original's copies
+        // there: they're refused unless `overwrite` (default: the original's).
+        let overwrite = params.bool("overwrite", default: original.overwrite)
         let jobId = try await Task.detached(priority: .userInitiated) {
             try engine.createJob(
                 source: URL(fileURLWithPath: original.sourcePath),
@@ -171,7 +178,8 @@ extension CopydServer {
                 preserveAttributes: original.preserveAttributes,
                 filter: filter,
                 ejectSourceWhenDone: original.ejectSourceWhenDone,
-                plan: plan
+                plan: plan,
+                overwrite: overwrite
             )
         }.value
         try copyRef(from: original.id, to: jobId, params: params)
@@ -288,6 +296,7 @@ extension CopydServer {
             "hashAlgos": job.hashAlgos.split(separator: ",").map(String.init),
             "verifyMode": job.verifyMode.rawValue,
             "maxRetries": job.maxRetries,
+            "overwrite": job.overwrite,
             "createdAt": JSONLine.timestamp(job.createdAt),
         ]
         if let startedAt = job.startedAt { object["startedAt"] = JSONLine.timestamp(startedAt) }

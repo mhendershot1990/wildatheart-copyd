@@ -90,7 +90,7 @@ final class SchemaCompatTests: XCTestCase {
         XCTAssertEqual(job?.label, "A001")
         try bundle.dbPool.read { db in
             XCTAssertFalse(try Migrations.makeMigrator().hasBeenSuperseded(db))
-            XCTAssertEqual(try Migrations.makeMigrator().appliedMigrations(db).last, "v10")
+            XCTAssertEqual(try Migrations.makeMigrator().appliedMigrations(db).last, "v11")
         }
     }
 

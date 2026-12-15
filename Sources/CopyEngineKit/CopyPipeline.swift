@@ -22,6 +22,9 @@ struct DestinationCopyResult: Sendable {
     /// never got that far (an open/write/rename failure — V2-M5).
     let hashes: [HashAlgorithm: String]
     let errorMessage: String?
+    /// Set when this destination failed for a classifiable reason — today
+    /// only `.targetExists` (something was already at the target path).
+    var failureKind: FileFailureKind? = nil
 }
 
 /// Outcome of `CopyPipeline.copyAndVerify` for one file.
@@ -117,6 +120,7 @@ enum CopyPipeline {
         config: CopyEngineConfig,
         expectedSource: ExpectedSource? = nil,
         resume: ResumePoint? = nil,
+        existingTargets: ExistingTargetPolicy = ExistingTargetPolicy(),
         onCheckpoint: ((ResumePoint) -> Void)? = nil,
         onProgress: @escaping @Sendable (Int64) -> Void
     ) -> FileCopyOutcome {
@@ -178,10 +182,21 @@ enum CopyPipeline {
             }
         }
 
+        // A backup with this task's tag means an earlier attempt was
+        // interrupted mid-replace (crash, or a restore that failed): what's at
+        // the final path is an unverified copy, so the original goes back
+        // first. Every return below leaves no backup behind (see `placed`).
+        var notes: [String] = []
+        for target in destinations {
+            let finalURL = URL(fileURLWithPath: target.rootPath).appendingPathComponent(relativePath)
+            if let note = ExistingTargets.restoreBackup(for: finalURL, tag: existingTargets.backupTag) {
+                notes.append(note)
+            }
+        }
+
         // wah-copyd (M3): a checkpoint is only usable if the source is
         // byte-for-byte the same file (identity) and every destination still
         // has a partial at least that long. Prefix hashes are checked below.
-        var notes: [String] = []
         var resumeOffset: Int64 = 0
         if let resume, resume.offset > 0, !destinations.isEmpty {
             let partialsLongEnough = destinations.allSatisfy { target in
@@ -202,6 +217,22 @@ enum CopyPipeline {
         for target in destinations {
             let finalURL = URL(fileURLWithPath: target.rootPath).appendingPathComponent(relativePath)
             let tempURL = finalURL.appendingPathExtension("copying")
+
+            // Refuse early — before a single byte is written — when something
+            // is already at the target and the job may not replace it. The
+            // existing file is never touched. (Re-checked at rename time.)
+            do {
+                try ExistingTargets.check(finalURL, policy: existingTargets)
+            } catch let error as ExistingTargetError {
+                if resumeOffset > 0 { try? fm.removeItem(at: tempURL) }
+                earlyFailures.append(
+                    DestinationCopyResult(
+                        destinationId: target.destinationId, rootPath: target.rootPath, absolutePath: finalURL.path,
+                        verified: false, hashes: [:], errorMessage: error.description, failureKind: error.failureKind
+                    )
+                )
+                continue
+            } catch {}
 
             if resumeOffset > 0, config.destinationWriteFailureHook?(finalURL) != true {
                 let fd = open(tempURL.path, O_WRONLY)
@@ -502,21 +533,43 @@ enum CopyPipeline {
         }
         let sourceHashes = hasher.finalizeHex()
 
+        // Rename into place. Never deletes an existing file: without
+        // permission to replace it the destination fails (`RENAME_EXCL`, so a
+        // file that appeared since the early check is caught too); with it,
+        // the existing file is renamed aside to a hidden backup that is only
+        // deleted once the new copy verifies (`commit`) and is restored on
+        // every other path (`rollBack`).
         var renamed: [OpenDestination] = []
+        var backups: [String: URL] = [:]  // finalURL.path -> backup of the file it replaced
         for o in opened {
-            try? fm.removeItem(at: o.finalURL)
             do {
-                try fm.moveItem(at: o.tempURL, to: o.finalURL)
+                if let backup = try ExistingTargets.place(tempURL: o.tempURL, at: o.finalURL, policy: existingTargets) {
+                    backups[o.finalURL.path] = backup
+                }
                 renamed.append(o)
             } catch {
                 try? fm.removeItem(at: o.tempURL)
+                let targetError = error as? ExistingTargetError
                 earlyFailures.append(
                     DestinationCopyResult(
                         destinationId: o.target.destinationId, rootPath: o.target.rootPath,
                         absolutePath: o.finalURL.path, verified: false, hashes: [:],
-                        errorMessage: "rename failed: \(error)"
+                        errorMessage: targetError?.failureKind != nil ? "\(error)" : "rename failed: \(error)",
+                        failureKind: targetError?.failureKind
                     )
                 )
+            }
+        }
+
+        /// The new copy at `o` is verified: drop the backup of what it replaced.
+        func commit(_ o: OpenDestination) {
+            if let backup = backups[o.finalURL.path] { try? fm.removeItem(at: backup) }
+        }
+        /// The new copy at `o` won't stay: put back what it replaced, or delete
+        /// it if it replaced nothing.
+        func rollBack(_ o: OpenDestination) {
+            if !ExistingTargets.rollBack(finalURL: o.finalURL, backup: backups[o.finalURL.path]) {
+                notes.append("could not restore the original \(o.finalURL.path); it is kept as a hidden backup")
             }
         }
 
@@ -621,15 +674,23 @@ enum CopyPipeline {
             // complete — only verification was interrupted — so they're renamed
             // back to `.copying` and checkpointed at full length; the resume then
             // just re-checks the prefix (= whole file) and goes straight to verify.
+            //
+            // Replacing: either way the original goes back to the final path
+            // now. A kept `.copying` partial is just our new bytes; on resume
+            // the original is renamed aside again at rename time (the job's
+            // `overwrite` is persisted), so between runs the destination only
+            // ever holds the original plus our `.copying` partial — never a
+            // backup.
             let keep = onCheckpoint != nil && earlyFailures.isEmpty && renamed.count == destinations.count
                 && sourceIdentity.size >= max(Int64(chunkSize), config.checkpointInterval)
                 && renamed.allSatisfy { (try? fm.moveItem(at: $0.finalURL, to: $0.tempURL)) != nil }
             if keep {
+                for o in renamed { rollBack(o) }  // final is now empty: restores backups only
                 onCheckpoint?(ResumePoint(offset: sourceIdentity.size, source: sourceIdentity))
             } else {
                 for o in renamed {
-                    try? fm.removeItem(at: o.finalURL)
                     try? fm.removeItem(at: o.tempURL)
+                    rollBack(o)
                 }
             }
             return FileCopyOutcome(
@@ -646,10 +707,10 @@ enum CopyPipeline {
         var paranoidMismatch: String?
         if verifyMode == .paranoid {
             if config.shouldStop() {
-                for o in renamed { try? fm.removeItem(at: o.finalURL) }
+                for o in renamed { rollBack(o) }
                 return FileCopyOutcome(
                     sourceHashes: sourceHashes, destinationResults: [], writeFailure: nil, stopped: true,
-                    paranoidMismatch: nil, attributeNotes: []
+                    paranoidMismatch: nil, attributeNotes: [], notes: notes
                 )
             }
             config.preSourceReReadHook?(URL(fileURLWithPath: sourcePath))
@@ -663,10 +724,33 @@ enum CopyPipeline {
             case let .failure(message):
                 paranoidMismatch = message
             case .stopped:
-                for o in renamed { try? fm.removeItem(at: o.finalURL) }
+                for o in renamed { rollBack(o) }
                 return FileCopyOutcome(
                     sourceHashes: sourceHashes, destinationResults: [], writeFailure: nil, stopped: true,
-                    paranoidMismatch: nil, attributeNotes: []
+                    paranoidMismatch: nil, attributeNotes: [], notes: notes
+                )
+            }
+        }
+
+        // Settle every renamed destination. A verified copy stays and the file
+        // it replaced (if any) is deleted. A copy that failed verification is
+        // not a copy: it's removed and any original put back — which also lets
+        // a retry start clean. A paranoid mismatch means the source itself is
+        // suspect, so every new copy is rolled back the same way.
+        let verifiedPaths = Set(results.filter(\.verified).map(\.absolutePath))
+        for o in renamed {
+            if paranoidMismatch == nil, verifiedPaths.contains(o.finalURL.path) {
+                commit(o)
+            } else {
+                rollBack(o)
+            }
+        }
+        if let paranoidMismatch {
+            results = results.map { r in
+                guard r.verified else { return r }
+                return DestinationCopyResult(
+                    destinationId: r.destinationId, rootPath: r.rootPath, absolutePath: r.absolutePath, verified: false,
+                    hashes: r.hashes, errorMessage: "copy rolled back: \(paranoidMismatch)"
                 )
             }
         }

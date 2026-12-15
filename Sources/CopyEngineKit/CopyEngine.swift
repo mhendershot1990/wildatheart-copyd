@@ -128,7 +128,8 @@ public actor CopyEngine {
         preserveAttributes: AttributePreservation = .datesPerms,
         filter: FileFilter? = nil,
         ejectSourceWhenDone: Bool = false,
-        plan: CopyPlanSource? = nil
+        plan: CopyPlanSource? = nil,
+        overwrite: Bool = false
     ) throws -> String {
         // wah-copyd (M2): streamed, batched job creation. The old version
         // scanned the whole card into memory, then inserted every row in one
@@ -188,7 +189,8 @@ public actor CopyEngine {
                 preserveAttributes: preserveAttributes,
                 filterJSON: FileFilterJSON.encode(filter),
                 ejectSourceWhenDone: ejectSourceWhenDone,
-                isStaging: true
+                isStaging: true,
+                overwrite: overwrite
             ).insert(db)
             for row in destinationRows { try row.insert(db) }
         }
@@ -1046,6 +1048,9 @@ public actor CopyEngine {
             for destination in destinations {
                 Self.deleteStrayCopyingFiles(under: URL(fileURLWithPath: destination.rootPath), keeping: keep)
             }
+            // A crash mid-replace leaves the original under a hidden backup
+            // name and an unverified copy at its path: put the original back.
+            Self.restoreReplaceBackups(jobId: job.id, destinationRoots: destinations.map(\.rootPath), dbPool: dbPool)
 
             recoveredIds.append(job.id)
         }
@@ -1160,6 +1165,7 @@ public actor CopyEngine {
         let verifyMode = jobForRun?.verifyMode ?? .standard
         let maxRetries = max(1, jobForRun?.maxRetries ?? 1)
         let preserveAttributes = jobForRun?.preserveAttributes ?? .datesPerms
+        let overwrite = jobForRun?.overwrite ?? false
 
         let destinations = (try? await dbPool.read { db in
             try CopyDestinationRecord.filter(Column("jobId") == jobId).fetchAll(db)
@@ -1207,7 +1213,8 @@ public actor CopyEngine {
                                 Self.runTask(
                                     task, destinations: destinations, dbPool: dbPool, config: jobConfig,
                                     hashAlgorithms: hashAlgorithms, verifyMode: verifyMode,
-                                    preserveAttributes: preserveAttributes, cardManifest: cardManifest, tracker: tracker
+                                    preserveAttributes: preserveAttributes, overwrite: overwrite,
+                                    cardManifest: cardManifest, tracker: tracker
                                 )
                             }
                         }
@@ -1486,13 +1493,14 @@ public actor CopyEngine {
     /// independence means a `.failed` task can have some destinations that
     /// already succeeded).
     ///
-    /// That in turn means a previous attempt may have already written a
-    /// `fileInstance` row for a destination this reset is about to recopy —
-    /// left alone, the redo would insert a second row for the same file at the
-    /// same destination path once it re-verifies. This deletes any such
-    /// stale row up front so a retried task never leaves duplicate
-    /// `fileInstance` rows behind. Must be called from inside a `dbPool.write`
-    /// transaction (it takes the already-open `Database`, not the pool).
+    /// A previous attempt may already have written a `fileInstance` row for a
+    /// destination this reset is about to recopy. That row is kept: the copy
+    /// it describes is still on disk, it marks the path as this task's own
+    /// (so the redo may replace it without the job's `overwrite`), and a redo
+    /// that fails there restores that very copy. `runTask` replaces the row
+    /// when the redo verifies, so no duplicates are left behind. Must be
+    /// called from inside a `dbPool.write` transaction (it takes the
+    /// already-open `Database`, not the pool).
     /// Resets every `.failed` task of `jobId` for another attempt, a page at
     /// a time (each page its own short transaction). Returns how many.
     private static func resetFailedTasksInPages(jobId: String, dbPool: DatabasePool) async throws -> Int {
@@ -1526,18 +1534,6 @@ public actor CopyEngine {
             try ctd.update(db)
         }
 
-        if let fileId = task.fileId {
-            for ctd in ctds {
-                guard let destination = try CopyDestinationRecord.fetchOne(db, key: ctd.destinationId) else { continue }
-                let absolutePath = URL(fileURLWithPath: destination.rootPath)
-                    .appendingPathComponent(task.destinationRelativePath).path
-                _ = try FileInstanceRecord
-                    .filter(Column("fileId") == fileId)
-                    .filter(Column("absolutePath") == absolutePath)
-                    .deleteAll(db)
-            }
-        }
-
         return task
     }
 
@@ -1556,6 +1552,7 @@ public actor CopyEngine {
         hashAlgorithms: [HashAlgorithm],
         verifyMode: VerifyMode,
         preserveAttributes: AttributePreservation,
+        overwrite: Bool,
         cardManifest: CardManifest?,
         tracker: ProgressTracker
     ) {
@@ -1568,11 +1565,23 @@ public actor CopyEngine {
 
         // wah-copyd (M3): what the scan saw (checked before copying) and any
         // resume checkpoint left by an earlier, interrupted attempt.
-        let (checkpoint, scannedModDate) = (try? dbPool.read { db -> (CopyTaskCheckpointRecord?, Date?) in
+        // Existing targets: copies this task already placed and verified in an
+        // earlier attempt of this job (its `fileInstance` rows) may be replaced
+        // by a retry without `overwrite`; anything else needs the job option.
+        let (checkpoint, scannedModDate, ownedPaths) = (try? dbPool.read {
+            db -> (CopyTaskCheckpointRecord?, Date?, [String]) in
             let checkpoint = try CopyTaskCheckpointRecord.fetchOne(db, key: task.id)
             let file = try task.fileId.flatMap { try FileRecord.fetchOne(db, key: $0) }
-            return (checkpoint, file?.modDate)
-        }) ?? (nil, nil)
+            let owned = try task.fileId.map {
+                try String.fetchAll(db, sql: "SELECT absolutePath FROM fileInstance WHERE fileId = ?", arguments: [$0])
+            } ?? []
+            return (checkpoint, file?.modDate, owned)
+        }) ?? (nil, nil, [])
+        let existingTargets = ExistingTargetPolicy(
+            overwrite: overwrite,
+            ownedPaths: Set(ownedPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }),
+            backupTag: ExistingTargets.tag(for: task.id)
+        )
 
         let targets = destinations.map { CopyDestinationTarget(destinationId: $0.id, rootPath: $0.rootPath) }
         let outcome = CopyPipeline.copyAndVerify(
@@ -1585,6 +1594,7 @@ public actor CopyEngine {
             config: config,
             expectedSource: ExpectedSource(size: task.sizeBytes, modDate: scannedModDate),
             resume: checkpoint.map(Self.resumePoint(from:)),
+            existingTargets: existingTargets,
             onCheckpoint: { point in Self.saveCheckpoint(point, taskId: task.id, dbPool: dbPool) },
             onProgress: { tracker.addBytes($0) }
         )
@@ -1698,7 +1708,8 @@ public actor CopyEngine {
                 let details = failedResults.map { "\($0.rootPath) (\($0.errorMessage ?? "hash mismatch"))" }
                 t.state = .failed
                 t.errorMessage = "verification failed at destination(s): \(details.joined(separator: ", "))"
-                t.failureKind = FileFailureKind.destination.rawValue
+                let refusedOnly = !failedResults.isEmpty && failedResults.allSatisfy { $0.failureKind == .targetExists }
+                t.failureKind = (refusedOnly ? FileFailureKind.targetExists : .destination).rawValue
             }
             try t.update(db)
 
@@ -1723,6 +1734,12 @@ public actor CopyEngine {
             if let fileId = t.fileId, outcome.paranoidMismatch == nil {
                 let now = Date()
                 for result in outcome.destinationResults where result.verified {
+                    // An earlier attempt's row for the same copy (see
+                    // `resetFailedTaskForRetry`) is superseded by this one.
+                    _ = try FileInstanceRecord
+                        .filter(Column("fileId") == fileId)
+                        .filter(Column("absolutePath") == result.absolutePath)
+                        .deleteAll(db)
                     try FileInstanceRecord(
                         id: UUID().uuidString,
                         fileId: fileId,

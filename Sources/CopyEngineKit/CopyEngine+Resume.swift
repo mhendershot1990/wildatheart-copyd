@@ -67,6 +67,33 @@ extension CopyEngine {
         }
     }
 
+    /// Crash recovery for safe replace (`ExistingTargets`): a backup named
+    /// with the tag of one of this job's not-done tasks means the process died
+    /// between renaming the original aside and settling the new copy, so the
+    /// original goes back to its path (replacing the unverified copy). A
+    /// backup of a `done` task — only possible if deleting it failed after the
+    /// copy verified — is left alone: the verified copy stays authoritative.
+    /// (Each task's next attempt also restores its own backup first, so this
+    /// mainly covers jobs that are never resumed.)
+    static func restoreReplaceBackups(jobId: String, destinationRoots: [String], dbPool: DatabasePool) {
+        let tags = Set((try? dbPool.read { db in
+            try String.fetchAll(
+                db, sql: "SELECT id FROM copyTask WHERE jobId = ? AND state != ?",
+                arguments: [jobId, TaskState.done.rawValue]
+            )
+        })?.map(ExistingTargets.tag(for:)) ?? [])
+        guard !tags.isEmpty else { return }
+        for root in destinationRoots {
+            guard let enumerator = FileManager.default.enumerator(
+                at: URL(fileURLWithPath: root), includingPropertiesForKeys: nil
+            ) else { continue }
+            for case let url as URL in enumerator {
+                guard let backup = ExistingTargets.parseBackup(url), tags.contains(backup.tag) else { continue }
+                _ = ExistingTargets.restoreBackup(for: backup.finalURL, tag: backup.tag)
+            }
+        }
+    }
+
     /// Cancel: a cancelled job never resumes, so its kept partials and
     /// checkpoints are garbage.
     static func discardPartials(jobId: String, dbPool: DatabasePool) {
