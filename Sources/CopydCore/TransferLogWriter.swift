@@ -14,7 +14,7 @@ import LibraryKit
 ///    "source": {algo: hash}, "destinations": {destId: {"state", "xxh64"}}, "error"?, "failureKind"?,
 ///    "target"?}` — `target` (path under each destination root) only for planned jobs
 ///    (`failureKind`: `source_changed | source_read_error | source_manifest_mismatch |
-///    source_open_error | destination | paranoid_mismatch`)
+///    source_open_error | destination | paranoid_mismatch | target_exists`)
 /// 3. footer — `{"summary": {"files", "done", "failed", "pending", "bytesDone"}}`
 ///
 /// Memory: rows are streamed from a database cursor and written through a

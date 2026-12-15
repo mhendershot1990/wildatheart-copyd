@@ -9,7 +9,7 @@ as they do under the launcher.
     try-offload.py scan   <src>
     try-offload.py plan   <src> -o plan.ndjson [--skip '*.JPG'] [--route '*.WAV=01_ORIGINALS/AUDIO'] [--default-folder F]
     try-offload.py offload <src> --dest A --dest B [--plan plan.ndjson] [--hash md5,sha256]
-                          [--verify paranoid] [--reports pdf,csv,ale] [--kill-after-bytes 1G]
+                          [--verify paranoid] [--reports pdf,csv,ale] [--kill-after-bytes 1G] [--overwrite]
                           [--modify-source REL [--modify-after-files N]]
     try-offload.py resume [jobId ...]     # resume paused/recovered jobs (all of them without ids)
     try-offload.py retry  <jobId>
@@ -330,7 +330,8 @@ def summarize(c: Copyd, f: Follower) -> int:
         moved = d["bytesDone"] - f.bytes0.get(jid, 0)
         say(f"  files   {d['filesDone']}/{d['filesTotal']}   bytes {human(d['bytesDone'])}/{human(d['bytesTotal'])}"
             f"   this run {human(moved)} in {elapsed:.1f}s ({human(moved / max(elapsed, .001))}/s)")
-        say(f"  hashes  {','.join(d['hashAlgos'])}   verify {d['verifyMode']}   retries {d['maxRetries']}")
+        say(f"  hashes  {','.join(d['hashAlgos'])}   verify {d['verifyMode']}   retries {d['maxRetries']}"
+            f"   overwrite {'yes' if d.get('overwrite') else 'no'}")
         if d.get("errorSummary"):
             say(f"  error   {d['errorSummary']}")
         for dest in d.get("destinations", []):
@@ -438,6 +439,8 @@ def cmd_offload(c: Copyd, args) -> int:
         "label": args.label or Path(args.source).name,
         "verifyMode": args.verify,
         "maxRetries": args.max_retries,
+        # Files already at a target path are refused unless asked for.
+        "overwrite": args.overwrite,
     }
     if args.hash:
         params["hashAlgos"] = [h for h in args.hash.split(",") if h]
@@ -581,6 +584,8 @@ def main(argv=None) -> int:
     s.add_argument("--reports", help="pdf,csv,ale: written automatically when the job settles")
     s.add_argument("--external-ref")
     s.add_argument("--mode", choices=("offload", "index"))
+    s.add_argument("--overwrite", action="store_true",
+                   help="replace files already at a target path (after the new copy verifies); default: refuse them")
     s.add_argument("--kill-after-bytes", type=parse_size, metavar="SIZE",
                    help="SIGKILL the helper once this much is copied (crash test; then `resume`)")
     s.add_argument("--modify-source", metavar="REL", help="append a byte to this source file mid-copy")
