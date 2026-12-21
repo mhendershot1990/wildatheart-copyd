@@ -470,6 +470,15 @@ enum Migrations {
             }
         }
 
+        // wah-copyd: `copyJob.frameExtensions` — the per-job image-sequence
+        // extension list (the server's editable `frame` list). Additive and
+        // nullable (NULL = the default list), so no reader-level bump.
+        migrator.registerMigration("v12") { db in
+            try db.alter(table: CopyJobRecord.databaseTableName) { t in
+                t.add(column: "frameExtensions", .text)
+            }
+        }
+
         return migrator
     }
 }

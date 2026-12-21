@@ -40,7 +40,12 @@ public enum CardScan {
         }
     }
 
-    public static func run(root: URL, filter: FileFilter?, manifestsDir: URL) throws -> Result {
+    /// `frameExtensions`: which extensions may form image sequences
+    /// (`ClipDetector.defaultFrameExtensions` when the client sent none).
+    public static func run(
+        root: URL, filter: FileFilter?, manifestsDir: URL,
+        frameExtensions: Set<String> = ClipDetector.defaultFrameExtensions
+    ) throws -> Result {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw CopydError.notFound("source folder \(root.path)")
@@ -71,7 +76,7 @@ public enum CardScan {
         var kinds: [String: Int] = [:]
         try FileScanner.walk(root: root, filter: filter) { files in
             try autoreleasepool {
-                let clips = ClipDetector.detect(files: files)
+                let clips = ClipDetector.detect(files: files, frameExtensions: frameExtensions)
                 clipCount += clips.count
                 var clipByPath: [String: String] = [:]
                 for clip in clips {

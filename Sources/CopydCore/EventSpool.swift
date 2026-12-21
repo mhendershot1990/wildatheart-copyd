@@ -62,7 +62,7 @@ public final class EventSpool: @unchecked Sendable {
 }
 
 public enum CopydVersion {
-    public static let current = "0.1.0"
+    public static let current = "0.2.0"
     public static let protocolVersion = "wah-copyd/1"
     public static let transferLogSchema = "wah-transfer-log/1"
     public static let manifestSchema = "wah-manifest/1"

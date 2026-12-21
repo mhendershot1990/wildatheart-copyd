@@ -311,6 +311,12 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
     /// written by older helpers get — means such a file fails with
     /// `target_exists` and is left untouched.
     public var overwrite: Bool
+    /// wah-copyd (`v12` migration): CSV of the lowercase, dot-less extensions
+    /// that may form image sequences in this job (the server's editable
+    /// `frame` list, passed by the client), so a re-run groups the same way.
+    /// `nil` — what rows written by older helpers get, and jobs whose client
+    /// sent no list — means `ClipDetector`'s default list; `""` means none.
+    public var frameExtensions: String?
 
     public init(
         id: String,
@@ -335,7 +341,8 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         filterJSON: String? = nil,
         ejectSourceWhenDone: Bool = false,
         isStaging: Bool = false,
-        overwrite: Bool = false
+        overwrite: Bool = false,
+        frameExtensions: String? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -360,6 +367,7 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
         self.ejectSourceWhenDone = ejectSourceWhenDone
         self.isStaging = isStaging
         self.overwrite = overwrite
+        self.frameExtensions = frameExtensions
     }
 }
 

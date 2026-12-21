@@ -397,7 +397,8 @@ final class ReportingTests: XCTestCase {
         // V2-M5 left behind — no migration of its own. V2-M7 (offload
         // presets) is the one that adds "v6", and wah-copyd's staging flag
         // adds "v7" and its resume checkpoints "v8" — all for unrelated reasons
-        // ("v10" is the rollback-safety marker, "v11" the job `overwrite` option).
-        XCTAssertEqual(applied, ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11"])
+        // ("v10" is the rollback-safety marker, "v11" the job `overwrite` option,
+        // "v12" the job `frameExtensions` list).
+        XCTAssertEqual(applied, ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12"])
     }
 }

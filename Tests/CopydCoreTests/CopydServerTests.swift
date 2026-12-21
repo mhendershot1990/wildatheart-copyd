@@ -198,6 +198,43 @@ final class CopydServerTests: XCTestCase {
         XCTAssertEqual(result["overwrite"] as? Bool, false)
     }
 
+    /// `frameExtensions` (the server's editable frame list) decides which
+    /// files form image sequences in `scan` and `startJob`, is stored with
+    /// the job, and carries over to a re-run.
+    func testFrameExtensionsReachScanJobAndRerun() async throws {
+        let frames = fixture.card.appendingPathComponent("SCANS", isDirectory: true)
+        try FileManager.default.createDirectory(at: frames, withIntermediateDirectories: true)
+        for index in 1...3 {
+            try Data("frame \(index)".utf8).write(to: frames.appendingPathComponent("plate.000\(index).jpg"))
+        }
+        let collector = LineCollector()
+        let server = try await openServer(collector)
+        let plain = try await server.request(collector, id: "s1", cmd: "scan", params: ["source": fixture.card.path])
+        XCTAssertEqual(plain.result["clipCount"] as? Int, 1, "default list: jpg doesn't group, only the RED clip")
+        let custom = try await server.request(collector, id: "s2", cmd: "scan", params: [
+            "source": fixture.card.path, "frameExtensions": [".JPG", "exr"],
+        ])
+        XCTAssertEqual(custom.result["clipCount"] as? Int, 2)
+
+        let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001",
+            "frameExtensions": ["JPG", ".exr"], "start": false,
+        ])
+        XCTAssertEqual(started.result["frameExtensions"] as? [String], ["exr", "jpg"])
+        let originalId = try XCTUnwrap(started.result["jobId"] as? String)
+        let rerun = try await server.request(collector, id: "2", cmd: "rerun", params: ["jobId": originalId, "start": false])
+        XCTAssertEqual(rerun.result["frameExtensions"] as? [String], ["exr", "jpg"])
+        let sequences = try await server.bundle.dbPool.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clip WHERE clipType = ?", arguments: [ClipType.imageSequence.rawValue])
+        }
+        XCTAssertEqual(sequences, 2, "the job and its re-run both group the jpg frames")
+
+        let defaulted = try await server.request(collector, id: "3", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.destination("nas2")], "label": "A001", "start": false,
+        ])
+        XCTAssertTrue(defaulted.result["frameExtensions"] is NSNull, "no list sent: the default, stored as null")
+    }
+
     /// `overwrite` is off unless asked for: a second job into the same
     /// destination is refused per file (`target_exists`), with it the copies
     /// are replaced.
