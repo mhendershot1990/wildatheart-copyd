@@ -39,9 +39,10 @@ extension CopydServer {
         let root = URL(fileURLWithPath: try params.string("source"))
         let filter = try Self.parseFilter(params.object("filter"))
         let manifests = home.manifests
+        let frameExtensions = Self.frameExtensions(params) ?? ClipDetector.defaultFrameExtensions
         // File-system walk: run off the actor so other commands stay responsive.
         let result = try await Task.detached(priority: .userInitiated) {
-            try CardScan.run(root: root, filter: filter, manifestsDir: manifests)
+            try CardScan.run(root: root, filter: filter, manifestsDir: manifests, frameExtensions: frameExtensions)
         }.value
         return result.json
     }
@@ -79,6 +80,7 @@ extension CopydServer {
         // Files already at a target path are refused (`target_exists`) unless
         // the client explicitly opts in; replacing is verify-then-swap safe.
         let overwrite = params.bool("overwrite", default: false)
+        let frameExtensions = Self.frameExtensions(params)
         let reportFormats = try Self.reportFormats(params, key: "reports", fallback: [])
 
         // Copy plan (optional): loaded into the plan table, looked up per
@@ -106,7 +108,8 @@ extension CopydServer {
             filter: filter,
             ejectSourceWhenDone: eject,
             plan: planSource,
-            overwrite: overwrite
+            overwrite: overwrite,
+            frameExtensions: frameExtensions
             )
         }.value
         try saveRef(jobId: jobId, params: params)
@@ -179,7 +182,8 @@ extension CopydServer {
                 filter: filter,
                 ejectSourceWhenDone: original.ejectSourceWhenDone,
                 plan: plan,
-                overwrite: overwrite
+                overwrite: overwrite,
+                frameExtensions: original.frameExtensions.map(Self.parseFrameCSV)
             )
         }.value
         try copyRef(from: original.id, to: jobId, params: params)
@@ -297,6 +301,7 @@ extension CopydServer {
             "verifyMode": job.verifyMode.rawValue,
             "maxRetries": job.maxRetries,
             "overwrite": job.overwrite,
+            "frameExtensions": job.frameExtensions.map { Self.parseFrameCSV($0).sorted() } ?? NSNull(),
             "createdAt": JSONLine.timestamp(job.createdAt),
         ]
         if let startedAt = job.startedAt { object["startedAt"] = JSONLine.timestamp(startedAt) }
@@ -377,6 +382,17 @@ extension CopydServer {
 
     static func parseHashCSV(_ csv: String) -> [HashAlgorithm] {
         (try? parseHashAlgos(csv.split(separator: ",").map(String.init))) ?? [.xxh64]
+    }
+
+    /// `frameExtensions` param (`scan`, `startJob`): the server's editable
+    /// frame list, normalized; `nil` when absent (use the default list).
+    static func frameExtensions(_ params: Params) -> Set<String>? {
+        params.optionalStrings("frameExtensions").map(ClipDetector.normalizedExtensions)
+    }
+
+    /// A job's stored `frameExtensions` CSV (`""` = no frame formats).
+    static func parseFrameCSV(_ csv: String) -> Set<String> {
+        Set(csv.split(separator: ",").map(String.init))
     }
 
     static func parseFilter(_ object: JSONObject?) throws -> FileFilter? {

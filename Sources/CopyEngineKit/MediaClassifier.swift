@@ -39,6 +39,10 @@ public enum MediaClassifier {
     /// (ARRIRAW `.arx`/`.ari` included) rather than a self-contained playable
     /// clip. Classified `.image` at the file level — `ClipDetector`'s clip
     /// model is what conveys "this is actually a sequence."
+    ///
+    /// Deliberately separate from `ClipDetector`'s per-job frame list (the
+    /// server's editable `frame` list): this only picks a file's display
+    /// kind and is never matched against the server, so it stays fixed.
     public static let frameCapableExtensions: Set<String> = ["arx", "ari", "dng", "exr", "dpx", "tif"]
 
     /// Classifies a lowercase (or mixed-case — this lowercases internally)

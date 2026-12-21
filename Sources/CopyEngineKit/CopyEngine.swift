@@ -112,6 +112,9 @@ public actor CopyEngine {
     /// - `mode: .index` is expected to be called with an empty `destinations` array:
     ///   the same rows are created, just with zero destinations, so each task is a
     ///   hash-only read of the source with no writes.
+    /// - wah-copyd: `frameExtensions` (lowercase, no dot) are the extensions
+    ///   that may form image sequences, stored with the job; `nil` uses
+    ///   `ClipDetector.defaultFrameExtensions`.
     /// - wah-copyd: with a `plan`, every file is still registered, but only
     ///   planned files become tasks (`.copy` in offload jobs, `.inPlace` in
     ///   index jobs), each written under its decision's `targetFolder`.
@@ -129,7 +132,8 @@ public actor CopyEngine {
         filter: FileFilter? = nil,
         ejectSourceWhenDone: Bool = false,
         plan: CopyPlanSource? = nil,
-        overwrite: Bool = false
+        overwrite: Bool = false,
+        frameExtensions: Set<String>? = nil
     ) throws -> String {
         // wah-copyd (M2): streamed, batched job creation. The old version
         // scanned the whole card into memory, then inserted every row in one
@@ -190,14 +194,16 @@ public actor CopyEngine {
                 filterJSON: FileFilterJSON.encode(filter),
                 ejectSourceWhenDone: ejectSourceWhenDone,
                 isStaging: true,
-                overwrite: overwrite
+                overwrite: overwrite,
+                frameExtensions: frameExtensions.map { $0.sorted().joined(separator: ",") }
             ).insert(db)
             for row in destinationRows { try row.insert(db) }
         }
 
         let context = InsertContext(
             assetId: assetId, jobId: jobId, sourceRootPath: source.path,
-            destinationIds: destinationRows.map(\.id), mode: mode, plan: plan
+            destinationIds: destinationRows.map(\.id), mode: mode, plan: plan,
+            frameExtensions: frameExtensions ?? ClipDetector.defaultFrameExtensions
         )
         var pendingDirectories: [[ScannedFile]] = []
         var pendingCount = 0
@@ -259,6 +265,8 @@ public actor CopyEngine {
         let destinationIds: [String]
         let mode: JobMode
         let plan: CopyPlanSource?
+        /// Extensions that may form image sequences (`ClipDetector.detect`).
+        let frameExtensions: Set<String>
 
         /// `nil` = no task for this file; otherwise its target folder (or `.some(nil)` for the root).
         func taskTarget(_ decision: PlanDecision?) -> String?? {
@@ -285,7 +293,7 @@ public actor CopyEngine {
         var clipIdByRelativePath: [String: String] = [:]
         var imageSequenceMemberPaths: Set<String> = []
         var middleFrameRelativePaths: Set<String> = []
-        for detected in ClipDetector.detect(files: files) {
+        for detected in ClipDetector.detect(files: files, frameExtensions: context.frameExtensions) {
             let clipId = UUID().uuidString
             try ClipRecord(
                 id: clipId,

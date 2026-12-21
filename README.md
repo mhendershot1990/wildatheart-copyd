@@ -177,11 +177,11 @@ Requests are handled concurrently, so match responses to requests by `id`.
 |---|---|---|
 | `hello` | none | protocol, version, home, spool, pid, supported hash algorithms, `reportFormats` |
 | `status` | none | queue order, active jobs, number of spool files waiting |
-| `scan` | `source`, `filter?` | summary: `fileCount`, `totalBytes`, `clipCount`, `vendor`, `reelName`, `isCameraCard`, `kinds`, `manifestPath`. The file list stays in the NDJSON manifest; it never goes over the pipe. |
-| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `overwrite?` (default false; see "Existing target files"), `externalRef?`, `metadata?`, `reports?` (`["pdf", "csv", "ale"]`, default none; see "Reports"), `start?` (default true) | job detail, including destination ids |
+| `scan` | `source`, `filter?`, `frameExtensions?` (see "Frame sequences") | summary: `fileCount`, `totalBytes`, `clipCount`, `vendor`, `reelName`, `isCameraCard`, `kinds`, `manifestPath`. The file list stays in the NDJSON manifest; it never goes over the pipe. |
+| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `overwrite?` (default false; see "Existing target files"), `frameExtensions?` (see "Frame sequences"), `externalRef?`, `metadata?`, `reports?` (`["pdf", "csv", "ale"]`, default none; see "Reports"), `start?` (default true) | job detail, including destination ids |
 | `pause`, `resume`, `cancel` | `jobId` | job detail |
 | `retry` | `jobId` (a paused, suspended or failed job) | job detail. Only failed and unfinished files run again. |
-| `rerun` | `jobId`, `label?`, `externalRef?`, `reports?`, `overwrite?` (default: the original's), `start?` | new job with the original job's settings, including its plan targets and `reports`. Into the same destinations the original's copies are already there, so without `overwrite` every file is refused (`target_exists`). |
+| `rerun` | `jobId`, `label?`, `externalRef?`, `reports?`, `overwrite?` (default: the original's), `start?` | new job with the original job's settings, including its plan targets, `frameExtensions` and `reports`. Into the same destinations the original's copies are already there, so without `overwrite` every file is refused (`target_exists`). |
 | `verify` | `jobId` | new job that re-hashes every verified copy the earlier job made |
 | `mhlVerify` | `manifestPath`, `label?` | new job that checks a folder against its ASC-MHL history or an MHL v1 file |
 | `moveJob` | `jobId`, `direction` (`up`, `down`) | queue order |
@@ -219,6 +219,19 @@ change; the line also has `storeMinReaderLevel`, `helperReaderLevel`,
 `helperVersion`, `setBy` and `unknownMigrations`, and the store is left
 untouched; see "Schema compatibility"), `state_unavailable` (the state
 directory or store can't be opened) or `startup_failed`.
+
+### Frame sequences
+
+Only files whose extension is on the frame list form image sequences
+(`plate.0001.exr` … → one clip); for anything else a trailing number is a
+clip or photo counter. The list is the server's editable `frame` file-type
+list (`GET /api/v1/file-types`), which the launcher passes as
+`frameExtensions` on `scan` and `startJob` so wah-copyd groups exactly like
+the server. Entries are lowercased and a leading dot is dropped; `[]` means
+no sequences. Without the param the built-in default is used (`exr dpx cin
+ari arx dng tif tiff png tga`, the server's seeded list). `startJob` stores
+the list with the job (job detail echoes it, `null` = default) and `rerun`
+reuses it; `retry` and `resume` keep the clips grouped at creation.
 
 ### Existing target files
 

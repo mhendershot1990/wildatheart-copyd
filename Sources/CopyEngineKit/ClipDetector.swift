@@ -63,7 +63,7 @@ public enum ClipDetector {
 
     // The patterns and rules below mirror the wildatheart server's
     // `clip_grouping/sequences.py` exactly (DOTTED, ANY_SEPARATOR,
-    // RANGE_TOKEN, FRAME_EXTENSIONS, MIN_FRAMES). The metadata records
+    // RANGE_TOKEN, the `frame` file-type list, MIN_FRAMES). The metadata records
     // wah-copyd uploads (first frame + `sequence`) are matched to the
     // server's clips, so any difference here shows up as failed metadata.
     // `[0-9]` rather than `\d`: `\d` also matches non-ASCII digits.
@@ -100,15 +100,34 @@ public enum ClipDetector {
     /// (`C0001.MP4`, `take_001.WAV`, `DSC_0001.JPG`) a trailing number is a
     /// clip or photo counter, not a frame number, so each file stays its own
     /// clip.
-    private static let frameExtensions: Set<String> = [
+    ///
+    /// This is only the default: the server's list is editable (admin File
+    /// types page), so the launcher fetches it and passes it per job
+    /// (`scan`/`startJob` `frameExtensions`). The default matches the
+    /// server's seeded list, for clients that don't send one.
+    public static let defaultFrameExtensions: Set<String> = [
         "exr", "dpx", "cin", "ari", "arx", "dng", "tif", "tiff", "png", "tga",
     ]
 
-    public static func detect(files: [ScannedFile]) -> [DetectedClip] {
+    /// A client-supplied extension list as `detect` compares it: lowercase,
+    /// without a leading dot, blanks dropped.
+    public static func normalizedExtensions(_ raw: [String]) -> Set<String> {
+        Set(raw.compactMap { entry in
+            var ext = entry.trimmingCharacters(in: .whitespaces).lowercased()
+            while ext.hasPrefix(".") { ext.removeFirst() }
+            return ext.isEmpty ? nil : ext
+        })
+    }
+
+    /// Groups `files` (one directory's worth, or more) into clips. Only
+    /// `frameExtensions` (lowercase, no dot) can form image sequences.
+    public static func detect(
+        files: [ScannedFile], frameExtensions: Set<String> = defaultFrameExtensions
+    ) -> [DetectedClip] {
         var claimed = Set<String>()
         var clips: [DetectedClip] = []
         clips.append(contentsOf: detectRedClips(files: files, claimed: &claimed))
-        clips.append(contentsOf: detectImageSequences(files: files, claimed: &claimed))
+        clips.append(contentsOf: detectImageSequences(files: files, frameExtensions: frameExtensions, claimed: &claimed))
         return clips
     }
 
@@ -171,7 +190,9 @@ public enum ClipDetector {
     /// contiguity is explicitly NOT required (a dropped/missing frame still
     /// yields one clip spanning `firstFrame...lastFrame` with `frameCount`
     /// less than that range's span).
-    private static func detectImageSequences(files: [ScannedFile], claimed: inout Set<String>) -> [DetectedClip] {
+    private static func detectImageSequences(
+        files: [ScannedFile], frameExtensions: Set<String>, claimed: inout Set<String>
+    ) -> [DetectedClip] {
         var groups: [SequenceKey: [SequenceMember]] = [:]
         var groupOrder: [SequenceKey] = []
 
@@ -180,7 +201,9 @@ public enum ClipDetector {
             // AppleDouble `._name.0001.exr` files are system clutter (the
             // server's `is_system`), never frames.
             guard !file.fileName.hasPrefix("._") else { continue }
-            guard let (base, digits) = parseSequenceStem(fileName: file.fileName, ext: file.ext) else { continue }
+            guard let (base, digits) = parseSequenceStem(
+                fileName: file.fileName, ext: file.ext, frameExtensions: frameExtensions
+            ) else { continue }
             guard let frame = Int(digits) else { continue }
             let key = SequenceKey(
                 directoryPath: directoryPath(of: file.relativePath),
@@ -220,8 +243,10 @@ public enum ClipDetector {
     /// Splits a frame file's extension-less stem into `(base, digits)`: the
     /// `<base>.<digits>` / `<base>_<digits>` pattern first, else any non-digit
     /// character before the trailing digit run. `nil` for anything that isn't
-    /// a frame format (`frameExtensions`) or has no such split.
-    private static func parseSequenceStem(fileName: String, ext: String) -> (base: String, digits: String)? {
+    /// a frame format (in `frameExtensions`) or has no such split.
+    private static func parseSequenceStem(
+        fileName: String, ext: String, frameExtensions: Set<String>
+    ) -> (base: String, digits: String)? {
         guard frameExtensions.contains(ext.lowercased()), fileName.count > ext.count + 1 else { return nil }
         let stem = String(fileName.dropLast(ext.count + 1))
         return split(stem, sequenceStemPattern) ?? split(stem, frameStemPattern)

@@ -131,4 +131,20 @@ final class SequenceGroupingFixtureTests: XCTestCase {
             XCTAssertEqual(found, fixture.sequences, fixture.label)
         }
     }
+    /// The frame list is the server's editable `frame` list, passed per job:
+    /// an extension the admin added (`jpg`) groups only when it's passed in,
+    /// and one left off the list (`dpx`) stops grouping.
+    func testCustomFrameListDecidesWhatGroups() {
+        let jpgs = SequenceGroupingFixtures.frames("SCANS/plate.", [1, 2, 3], width: 4, ".JPG")
+        let dpxs = SequenceGroupingFixtures.frames("SCANS/grade.", [1, 2, 3], width: 4, ".dpx")
+        let files = (jpgs + dpxs).map(scanned)
+
+        XCTAssertEqual(ClipDetector.detect(files: files).map(\.name), ["grade"], "default list: dpx only")
+        let custom = ClipDetector.normalizedExtensions([".JPG", " "])
+        XCTAssertEqual(custom, ["jpg"])
+        let clips = ClipDetector.detect(files: files, frameExtensions: custom)
+        XCTAssertEqual(clips.map(\.name), ["plate"])
+        XCTAssertEqual(clips.first?.memberRelativePaths, jpgs)
+        XCTAssertTrue(ClipDetector.detect(files: files, frameExtensions: []).isEmpty, "an empty list groups nothing")
+    }
 }
