@@ -1,6 +1,7 @@
 import CopyEngineKit
 import CopydCore
 import Foundation
+import GRDB
 import LibraryKit
 import XCTest
 
@@ -417,6 +418,89 @@ final class CopydPlanTests: XCTestCase {
         XCTAssertEqual(Set(bases), [Optional("Footage/D01/A/A001")])
     }
 
+    /// An old project sorted into folders: source folders are dropped, a RED
+    /// clip and a Mac package stay whole.
+    func testSortedOffloadDropsSourceFolders() async throws {
+        let targets = [
+            "Footage/CamA/A001.braw": "ORIGINALS/02/A/A001.braw",
+            "Footage/CamB/B001.RDC/B001_001.R3D": "ORIGINALS/02/B/B001.RDC/B001_001.R3D",
+            "Footage/CamB/B001.RDC/B001_002.R3D": "ORIGINALS/02/B/B001.RDC/B001_002.R3D",
+            "Graphics/Logos/v2/logo.png": "GFX/logo.png",
+            "Edit/Show.fcpbundle/Event/data.plist": "PROJECTS/Show.fcpbundle/Event/data.plist",
+            "Notes/todo.txt": "todo.txt",
+        ]
+        let source = fixture.root.appendingPathComponent("old-project")
+        for path in targets.keys {
+            let url = source.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(path.utf8).write(to: url)
+        }
+        let collector = LineCollector()
+        let server = try CopydServer.open(home: fixture.home, out: collector.writer, ffprobe: nil)
+        try await server.startup(watchVolumes: false)
+        let nas = fixture.destination("nas")
+        let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": source.path, "destinations": [nas], "label": "OLD", "reports": ["csv"],
+            "planPath": try writePlan(targets.map { ["path": $0.key, "action": "copy", "target": $0.value] }),
+        ])
+        XCTAssertTrue(started.ok, "\(started)")
+        let completed = try await collector.waitFor { $0["event"] as? String == "jobCompleted" }
+        XCTAssertEqual(completed["state"] as? String, "completed")
+
+        for (path, target) in targets {
+            let copy = try? Data(contentsOf: URL(fileURLWithPath: nas).appendingPathComponent(target))
+            XCTAssertEqual(copy, Data(path.utf8), target)
+        }
+        let log = try String(contentsOfFile: try XCTUnwrap(completed["transferLogPath"] as? String), encoding: .utf8)
+            .split(separator: "\n").map { try JSONLine.decode(String($0)) }
+        let logged = log.reduce(into: [String: String]()) { found, line in
+            if let path = line["path"] as? String { found[path] = line["target"] as? String }
+        }
+        XCTAssertEqual(logged, targets)
+
+        // Each folder's ASC-MHL history lists the files where they are now.
+        let history = URL(fileURLWithPath: nas).appendingPathComponent("ORIGINALS/02/B/ascmhl")
+        XCTAssertEqual(try MHLReader.readLatestGeneration(ascmhlFolder: history).entries.map(\.relativePath),
+                       ["B001.RDC/B001_001.R3D", "B001.RDC/B001_002.R3D"])
+        let verify = try await server.request(collector, id: "2", cmd: "mhlVerify", params: ["manifestPath": nas + "/GFX"])
+        let verifyId = try XCTUnwrap(verify.result["jobId"] as? String)
+        let verified = try await collector.waitFor {
+            $0["event"] as? String == "jobCompleted" && $0["jobId"] as? String == verifyId
+        }
+        XCTAssertEqual(verified["state"] as? String, "completed")
+
+        let ready = try await collector.waitFor { $0["event"] as? String == "reportsReady" }
+        let csv = try XCTUnwrap((ready["reports"] as? [JSONObject])?.first { $0["scope"] as? String == "job" }?["path"] as? String)
+        let report = try String(contentsOfFile: csv, encoding: .utf8)
+        for (path, target) in targets { XCTAssertTrue(report.contains("\(target),\(path),"), target) }
+
+        // A re-run plans the same places.
+        let jobId = try XCTUnwrap(started.result["jobId"] as? String)
+        let rerun = try await server.request(collector, id: "3", cmd: "rerun", params: ["jobId": jobId, "start": false])
+        let rerunId = try XCTUnwrap(rerun.result["jobId"] as? String)
+        let planned = try await server.bundle.dbPool.read { db in
+            try CopyTaskRecord.filter(Column("jobId") == rerunId).fetchAll(db).map(\.destinationRelativePath)
+        }
+        XCTAssertEqual(Set(planned), Set(targets.values))
+    }
+
+    /// Even with `overwrite`, one file of a job may never replace another.
+    func testTwoFilesWithTheSameTargetAreRefused() async throws {
+        let collector = LineCollector()
+        let server = try CopydServer.open(home: fixture.home, out: collector.writer, ffprobe: nil)
+        try await server.startup(watchVolumes: false)
+        let response = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001", "overwrite": true,
+            "planPath": try writePlan([
+                ["path": "v1/Logo.png", "action": "copy", "target": "GFX/Logo.png"],
+                ["path": "v2/logo.png", "action": "copy", "target": "GFX/logo.png"],
+            ]),
+        ])
+        let error = try XCTUnwrap(response["error"] as? JSONObject)
+        XCTAssertEqual(error["code"] as? String, "bad_request")
+        XCTAssertTrue((error["message"] as? String ?? "").contains("two files would be copied to 'GFX/logo.png'"), "\(error)")
+    }
+
     func testMalformedPlanIsRejected() async throws {
         let collector = LineCollector()
         let server = try CopydServer.open(home: fixture.home, out: collector.writer, ffprobe: nil)
@@ -424,7 +508,8 @@ final class CopydPlanTests: XCTestCase {
         for (line, expected) in [
             (["path": "x.R3D", "action": "teleport"] as JSONObject, "unknown action"),
             (["path": "x.R3D", "action": "copy", "targetFolder": "../escape"], "invalid target folder"),
-            (["path": "x.R3D", "action": "copy", "target": "Footage/other.R3D"], "must end with"),
+            (["path": "x.R3D", "action": "copy", "target": "Footage/other.R3D"], "must keep the file's name"),
+            (["path": "x.R3D", "action": "copy", "target": "../x.R3D"], "invalid target folder"),
         ] {
             let response = try await server.request(collector, id: UUID().uuidString, cmd: "startJob", params: [
                 "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001",

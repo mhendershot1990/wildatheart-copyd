@@ -110,7 +110,7 @@ final class RollbackTests: XCTestCase {
         let queuedId = try await queueJobAndClose()
         try applyFutureMigration("""
             ALTER TABLE copyTask RENAME COLUMN targetBase TO targetFolder;
-            UPDATE schemaCompat SET minReaderLevel = 2, setBy = 'v99_future' WHERE id = 1;
+            UPDATE schemaCompat SET minReaderLevel = 3, setBy = 'v99_future' WHERE id = 1;
             """)
         // `-shm` is SQLite's shared-memory index: readers update it, it holds no data.
         let libraryBefore = try files(in: fixture.home.libraryURL, excluding: "-shm")
@@ -128,12 +128,12 @@ final class RollbackTests: XCTestCase {
         let fatal = CopydFatal.openFailed(home: fixture.home, error: try XCTUnwrap(thrown))
         XCTAssertEqual(fatal["event"] as? String, "fatal")
         XCTAssertEqual(fatal["code"] as? String, "store_newer_than_helper")
-        XCTAssertEqual(fatal["storeMinReaderLevel"] as? Int, 2)
+        XCTAssertEqual(fatal["storeMinReaderLevel"] as? Int, 3)
         XCTAssertEqual(fatal["helperReaderLevel"] as? Int, LibraryBundle.schemaReaderLevel)
         XCTAssertEqual(fatal["helperVersion"] as? String, CopydVersion.current)
         XCTAssertEqual(fatal["unknownMigrations"] as? [String], ["v99_future"])
         let message = try XCTUnwrap(fatal["message"] as? String)
-        XCTAssertTrue(message.contains("level 2") && message.contains("level 1"), message)
+        XCTAssertTrue(message.contains("level 3") && message.contains("level 2"), message)
         XCTAssertTrue(message.contains(CopydVersion.current), message)
 
         XCTAssertEqual(try files(in: fixture.home.libraryURL, excluding: "-shm"), libraryBefore,

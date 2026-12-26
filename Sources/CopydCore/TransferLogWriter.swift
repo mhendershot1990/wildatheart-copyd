@@ -83,7 +83,8 @@ public enum TransferLogWriter {
     private static func writeFileLines(jobId: String, db: Database, into buffer: inout BufferedLines) throws -> JSONObject {
         let cursor = try Row.fetchCursor(db, sql: """
             SELECT t.id AS taskId, t.relativePath, t.sizeBytes, t.state, t.attempt,
-                   t.sourceXXH64, t.extraHashes, t.errorMessage, t.failureKind, t.targetBase,
+                   t.sourceXXH64, t.extraHashes, t.errorMessage, t.failureKind, t.targetBase, t.pathInTarget,
+                   \(CopyTaskRecord.targetPathSQL) AS target,
                    d.destinationId, d.state AS destState, d.destXXH64
             FROM copyTask t
             LEFT JOIN copyTaskDestination d ON d.taskId = t.id
@@ -132,7 +133,7 @@ public enum TransferLogWriter {
                 ]
                 if let error: String = row["errorMessage"] { line["error"] = error }
                 if let kind: String = row["failureKind"] { line["failureKind"] = kind }
-                if let base: String = row["targetBase"] { line["target"] = base + "/" + (row["relativePath"] as String) }
+                if row["targetBase"] != nil || row["pathInTarget"] != nil { line["target"] = row["target"] as String }
                 current = (taskId, line, [:])
             }
             if let destinationId: String = row["destinationId"] {

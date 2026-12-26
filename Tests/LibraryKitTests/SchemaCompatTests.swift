@@ -60,12 +60,12 @@ final class SchemaCompatTests: XCTestCase {
         }
     }
 
-    func testFreshStoreRecordsReaderLevelOne() throws {
+    func testFreshStoreRecordsTheReaderLevel() throws {
         let bundle = try LibraryBundle.create(at: makeBundleURL())
         let marker = try XCTUnwrap(try marker(bundle.dbPool))
-        XCTAssertEqual(marker.0, 1)
-        XCTAssertEqual(marker.1, "v10")
-        XCTAssertEqual(LibraryBundle.schemaReaderLevel, 1)
+        XCTAssertEqual(marker.0, 2)
+        XCTAssertEqual(marker.1, "v13")
+        XCTAssertEqual(LibraryBundle.schemaReaderLevel, 2)
     }
 
     /// The normal upgrade path: a v9 store (no marker yet) with a job in it
@@ -84,13 +84,13 @@ final class SchemaCompatTests: XCTestCase {
         try pool.close()
 
         let bundle = try LibraryBundle.open(url: url)
-        XCTAssertEqual(try marker(bundle.dbPool)?.0, 1)
+        XCTAssertEqual(try marker(bundle.dbPool)?.0, 2)
         let job = try bundle.dbPool.read { db in try CopyJobRecord.fetchOne(db, key: "job-1") }
         XCTAssertEqual(job?.state, .scheduled)
         XCTAssertEqual(job?.label, "A001")
         try bundle.dbPool.read { db in
             XCTAssertFalse(try Migrations.makeMigrator().hasBeenSuperseded(db))
-            XCTAssertEqual(try Migrations.makeMigrator().appliedMigrations(db).last, "v12")
+            XCTAssertEqual(try Migrations.makeMigrator().appliedMigrations(db).last, "v13")
         }
     }
 
@@ -119,7 +119,7 @@ final class SchemaCompatTests: XCTestCase {
         try created.dbPool.write { db in
             try db.execute(sql: "INSERT INTO grdb_migrations (identifier) VALUES ('v99_future')")
             try db.execute(sql: "ALTER TABLE copyTask RENAME COLUMN targetBase TO targetFolder")
-            try Migrations.requireReaderLevel(2, by: "v99_future", db)
+            try Migrations.requireReaderLevel(3, by: "v99_future", db)
         }
         try created.dbPool.close()
         let before = try snapshot(url)
@@ -127,7 +127,7 @@ final class SchemaCompatTests: XCTestCase {
 
         XCTAssertThrowsError(try LibraryBundle.open(url: url)) { error in
             XCTAssertEqual(error as? LibraryError, .storeNewerThanHelper(
-                storeMinReaderLevel: 2, setBy: "v99_future", helperReaderLevel: 1, unknownMigrations: ["v99_future"]
+                storeMinReaderLevel: 3, setBy: "v99_future", helperReaderLevel: 2, unknownMigrations: ["v99_future"]
             ))
         }
         XCTAssertEqual(try snapshot(url), before, "the bundle must be byte-identical after a refused open")

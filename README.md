@@ -303,12 +303,16 @@ file and passes `planPath` to `startJob`:
 ```jsonc
 {"path": "A001_C001.RDC/A001_C001_001.R3D", "action": "copy", "targetFolder": "Footage/D03/A/A001"}
 {"path": "SOUND/a.WAV", "action": "copy", "target": "Audio/Podcast/D03/SOUND/a.WAV"}   // same thing, as a full target
+{"path": "Graphics/Logos/v2/logo.png", "action": "copy", "target": "Graphics/logo.png"}   // without its source folders
 {"path": "DCIM/1.JPG", "action": "skip"}
 ```
 
 **`action`:**
-- `copy`: written to `<destination root>/<targetFolder>/<path>`, so the card's
-  folder structure stays intact under the target folder.
+- `copy` with `targetFolder`: written to `<destination root>/<targetFolder>/<path>`,
+  so the card's folder structure stays intact under the target folder.
+- `copy` with `target`: written to `<destination root>/<target>`. It may drop
+  source folders but must keep the file's name. The target folder is then
+  `target` without the part it shares with the end of `path`.
 - `skip`: registered only.
 - `in_place`: becomes a hash-only task, but only in an `index` job.
 
@@ -316,7 +320,8 @@ file and passes `planPath` to `startJob`:
 - A file missing from the plan is registered only, and is counted as
   `unplannedFiles`.
 - Lines without `path` are ignored. A bad action or target folder (absolute,
-  `..`, empty segments) rejects the whole `startJob`.
+  `..`, empty segments) rejects the whole `startJob`, and so do two files with
+  the same target (upper and lower case count as the same).
 - The plan is loaded into the database and looked up one folder at a time, so
   plan size doesn't affect memory.
 

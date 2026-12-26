@@ -268,13 +268,13 @@ public actor CopyEngine {
         /// Extensions that may form image sequences (`ClipDetector.detect`).
         let frameExtensions: Set<String>
 
-        /// `nil` = no task for this file; otherwise its target folder (or `.some(nil)` for the root).
-        func taskTarget(_ decision: PlanDecision?) -> String?? {
-            guard plan != nil else { return .some(nil) }
+        /// Where this file's task writes; `nil` = no task for this file.
+        func taskTarget(_ decision: PlanDecision?) -> PlanDecision? {
+            guard plan != nil else { return PlanDecision(action: .copy) }
             guard let decision else { return nil }  // not in the plan → registered only
             switch (decision.action, mode) {
-            case (.copy, .offload): return .some(decision.targetFolder)
-            case (.inPlace, .index): return .some(nil)
+            case (.copy, .offload): return decision
+            case (.inPlace, .index): return PlanDecision(action: .inPlace)
             default: return nil
             }
         }
@@ -349,7 +349,8 @@ public actor CopyEngine {
                 relativePath: scannedFile.relativePath,
                 sizeBytes: scannedFile.sizeBytes,
                 state: .pending,
-                targetBase: target
+                targetBase: target.targetFolder,
+                pathInTarget: target.pathInTarget
             ).insert(db)
             for destinationId in context.destinationIds {
                 try CopyTaskDestinationRecord(taskId: taskId, destinationId: destinationId, state: .pending).insert(db)
@@ -1437,7 +1438,7 @@ public actor CopyEngine {
             //
             // wah-copyd (copy plans): one ASC-MHL history per target folder the
             // plan wrote into (`targetBase`), with paths relative to that folder —
-            // each folder holds an intact card structure and its own manifest.
+            // each folder has its own manifest.
             do {
                 let bases = try await dbPool.read { db in
                     try String?.fetchAll(db, sql: """
@@ -1456,11 +1457,11 @@ public actor CopyEngine {
                     _ = try MHLWriter.writeGeneration(destinationRoot: manifestRoot, creatorInfo: creatorInfo) { emit in
                         try dbPool.read { db in
                             let cursor = try Row.fetchCursor(db, sql: """
-                                SELECT t.relativePath, t.sizeBytes, t.sourceXXH64, t.extraHashes
+                                SELECT \(CopyTaskRecord.pathInTargetSQL) AS path, t.sizeBytes, t.sourceXXH64, t.extraHashes
                                 FROM copyTaskDestination d
                                 JOIN copyTask t ON t.id = d.taskId
                                 WHERE d.destinationId = ? AND d.state = ? AND t.targetBase IS ?
-                                ORDER BY t.relativePath
+                                ORDER BY path
                                 """, arguments: [destination.id, TaskDestinationState.verified.rawValue, base])
                             while let row = try cursor.next() {
                                 // Per-row pool: JSON decoding and date formatting
@@ -1469,7 +1470,7 @@ public actor CopyEngine {
                                     var hashes = ExtraHashesJSON.decode(row["extraHashes"])
                                     hashes[.xxh64] = (row["sourceXXH64"] as String?) ?? ""
                                     try emit(MHLEntry(
-                                        relativePath: row["relativePath"], sizeBytes: row["sizeBytes"],
+                                        relativePath: row["path"], sizeBytes: row["sizeBytes"],
                                         hashes: hashes, hashDate: now
                                     ))
                                 }

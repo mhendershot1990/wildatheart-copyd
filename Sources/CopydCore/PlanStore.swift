@@ -7,7 +7,7 @@ import LibraryKit
 /// (`GET /offloads/{uuid}/plan`), one JSON object per line:
 ///
 ///     {"path": "<card-relative>", "action": "copy|skip|in_place",
-///      "targetFolder": "Footage/D03/A/A001"}        // or "target": "<folder>/<path>"
+///      "targetFolder": "Footage/D03/A/A001"}        // or "target": "<full path>"
 ///
 /// Lines without `path` (a header or summary) are ignored. The file is
 /// loaded into the `copydPlan` table in batches and looked up a directory at
@@ -15,17 +15,31 @@ import LibraryKit
 public struct PlanStore: Sendable {
     let dbPool: DatabasePool
 
+    /// A plan line, ready to store.
+    struct Entry {
+        let path: String
+        let decision: PlanDecision
+    }
+
     public init(dbPool: DatabasePool) throws {
         self.dbPool = dbPool
         try dbPool.write { db in
+            // Plans only live while a job is being created, so a table from an
+            // older version is simply replaced.
+            if try db.tableExists("copydPlan"), try !db.columns(in: "copydPlan").contains(where: { $0.name == "targetKey" }) {
+                try db.drop(table: "copydPlan")
+            }
             try db.execute(sql: """
                 CREATE TABLE IF NOT EXISTS copydPlan (
                     planId TEXT NOT NULL,
                     path TEXT NOT NULL,
                     action TEXT NOT NULL,
                     targetFolder TEXT,
+                    pathInTarget TEXT,
+                    targetKey TEXT,
                     PRIMARY KEY (planId, path)
-                ) WITHOUT ROWID
+                ) WITHOUT ROWID;
+                CREATE UNIQUE INDEX IF NOT EXISTS copydPlan_target ON copydPlan(planId, targetKey);
                 """)
         }
     }
@@ -39,19 +53,14 @@ public struct PlanStore: Sendable {
     /// malformed line (with its line number).
     public func load(from url: URL) throws -> Loaded {
         let planId = UUID().uuidString
-        var batch: [(String, String, String?)] = []
+        var batch: [Entry] = []
         var count = 0
         func flush() throws {
             guard !batch.isEmpty else { return }
             let rows = batch
             batch = []
             try dbPool.write { db in
-                for (path, action, folder) in rows {
-                    try db.execute(
-                        sql: "INSERT OR REPLACE INTO copydPlan (planId, path, action, targetFolder) VALUES (?, ?, ?, ?)",
-                        arguments: [planId, path, action, folder]
-                    )
-                }
+                for entry in rows { try Self.insert(entry, planId: planId, db) }
             }
         }
         do {
@@ -71,7 +80,29 @@ public struct PlanStore: Sendable {
         return Loaded(planId: planId, entries: count)
     }
 
-    static func parse(_ line: String, lineNumber: Int) throws -> (String, String, String?)? {
+    private static func insert(_ entry: Entry, planId: String, _ db: Database) throws {
+        let decision = entry.decision
+        let target = decision.action == .copy ? decision.target(for: entry.path) : nil
+        do {
+            try db.execute(sql: """
+                INSERT INTO copydPlan (planId, path, action, targetFolder, pathInTarget, targetKey)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (planId, path) DO UPDATE SET action = excluded.action,
+                    targetFolder = excluded.targetFolder, pathInTarget = excluded.pathInTarget,
+                    targetKey = excluded.targetKey
+                """, arguments: [planId, entry.path, decision.action.rawValue, decision.targetFolder,
+                                 decision.pathInTarget, target.map(sameOnDisk)])
+        } catch let error as DatabaseError where error.resultCode == .SQLITE_CONSTRAINT {
+            throw CopydError.badRequest("two files would be copied to '\(target ?? entry.path)'")
+        }
+    }
+
+    /// Mac drives usually ignore case and how accents are written.
+    private static func sameOnDisk(_ path: String) -> String {
+        path.precomposedStringWithCanonicalMapping.lowercased()
+    }
+
+    static func parse(_ line: String, lineNumber: Int) throws -> Entry? {
         guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
         let object = try JSONLine.decode(line)
         guard let path = object["path"] as? String else { return nil }
@@ -79,19 +110,20 @@ public struct PlanStore: Sendable {
         guard let action = PlanAction(rawValue: actionRaw) else {
             throw CopydError.badRequest("plan line \(lineNumber): unknown action '\(actionRaw)'")
         }
-        var folder = object["targetFolder"] as? String
-        if folder == nil, let target = object["target"] as? String {
-            guard target == path || target.hasSuffix("/" + path) else {
-                throw CopydError.badRequest("plan line \(lineNumber): target must end with the card-relative path")
+        do {
+            if let folder = object["targetFolder"] as? String {
+                if !folder.isEmpty { try PlanDecision.validateTargetFolder(folder) }
+                return Entry(path: path, decision: PlanDecision(action: action, targetFolder: folder))
             }
-            folder = target == path ? nil : String(target.dropLast(path.count + 1))
-        }
-        if let folder, !folder.isEmpty {
-            do { try PlanDecision.validateTargetFolder(folder) } catch {
-                throw CopydError.badRequest("plan line \(lineNumber): invalid target folder '\(folder)'")
+            guard let target = object["target"] as? String else {
+                return Entry(path: path, decision: PlanDecision(action: action))
             }
+            return Entry(path: path, decision: try PlanDecision(action: action, target: target, path: path))
+        } catch let CopyPlanError.invalidTargetFolder(folder) {
+            throw CopydError.badRequest("plan line \(lineNumber): invalid target folder '\(folder)'")
+        } catch let CopyPlanError.fileNameChanged(target) {
+            throw CopydError.badRequest("plan line \(lineNumber): target must keep the file's name '\(target)'")
         }
-        return (path, action.rawValue, folder?.isEmpty == true ? nil : folder)
     }
 
     public func source(planId: String) -> Source {
@@ -130,13 +162,15 @@ public struct PlanStore: Sendable {
                 let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
                 let rows = try dbPool.read { db in
                     try Row.fetchAll(db, sql: """
-                        SELECT path, action, targetFolder FROM copydPlan
+                        SELECT path, action, targetFolder, pathInTarget FROM copydPlan
                         WHERE planId = ? AND path IN (\(marks))
                         """, arguments: StatementArguments([planId] + chunk))
                 }
                 for row in rows {
                     guard let action = PlanAction(rawValue: row["action"]) else { continue }
-                    found[row["path"]] = PlanDecision(action: action, targetFolder: row["targetFolder"])
+                    found[row["path"]] = PlanDecision(
+                        action: action, targetFolder: row["targetFolder"], pathInTarget: row["pathInTarget"]
+                    )
                 }
             }
             lock.lock()
@@ -161,13 +195,14 @@ struct OriginalJobPlan: CopyPlanSource {
             let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
             let rows = try dbPool.read { db in
                 try Row.fetchAll(db, sql: """
-                    SELECT relativePath, targetBase FROM copyTask
+                    SELECT relativePath, targetBase, pathInTarget FROM copyTask
                     WHERE jobId = ? AND relativePath IN (\(marks))
                     """, arguments: StatementArguments([jobId] + chunk))
             }
             for row in rows {
                 found[row["relativePath"]] = PlanDecision(
-                    action: mode == .index ? .inPlace : .copy, targetFolder: row["targetBase"]
+                    action: mode == .index ? .inPlace : .copy, targetFolder: row["targetBase"],
+                    pathInTarget: row["pathInTarget"]
                 )
             }
         }
@@ -178,7 +213,8 @@ struct OriginalJobPlan: CopyPlanSource {
     /// tasks than registered files).
     static func wasPlanned(jobId: String, assetId: String?, db: Database) throws -> Bool {
         let targeted = try Int.fetchOne(
-            db, sql: "SELECT COUNT(*) FROM copyTask WHERE jobId = ? AND targetBase IS NOT NULL", arguments: [jobId]
+            db, sql: "SELECT COUNT(*) FROM copyTask WHERE jobId = ? AND (targetBase IS NOT NULL OR pathInTarget IS NOT NULL)",
+            arguments: [jobId]
         ) ?? 0
         if targeted > 0 { return true }
         guard let assetId else { return false }

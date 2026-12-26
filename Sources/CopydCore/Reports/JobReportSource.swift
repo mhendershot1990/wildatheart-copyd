@@ -97,7 +97,7 @@ public struct JobReportFile: Sendable {
     public var destinations: [String: Destination]
 
     /// Path under the destination root (the target for planned jobs).
-    public var targetPath: String { targetBase.map { $0 + "/" + relativePath } ?? relativePath }
+    public var targetPath: String
     public var fileName: String { (relativePath as NSString).lastPathComponent }
     public var verifiedCopies: Int { destinations.values.filter { $0.state == "verified" }.count }
 }
@@ -116,7 +116,8 @@ public struct ReportMediaItem: Sendable {
     public var failed: Int
     public var metadata: ReportMetadata?
 
-    public var targetPath: String { targetBase.map { $0 + "/" + firstPath } ?? firstPath }
+    /// The first file's path under the destination root.
+    public var targetPath: String
     public var statusText: String {
         if failed > 0 { return "FAILED (\(failed))" }
         return done == files ? "OK" : "\(files - done) pending"
@@ -330,7 +331,7 @@ public struct JobReportSource: Sendable {
     private func filePage(base: String?, after: (path: String, id: String)?) throws -> [JobReportFile] {
         try dbPool.read { db in
             var sql = """
-                SELECT t.id, t.relativePath, t.targetBase, t.sizeBytes, t.state, t.attempt, t.sourceXXH64,
+                SELECT t.id, t.relativePath, t.targetBase, \(CopyTaskRecord.targetPathSQL) AS target, t.sizeBytes, t.state, t.attempt, t.sourceXXH64,
                        t.extraHashes, t.errorMessage, t.failureKind, f.mediaKind, c.name AS clipName,
                        \(ReportMetadata.columns)
                 FROM copyTask t
@@ -358,7 +359,7 @@ public struct JobReportSource: Sendable {
                     sizeBytes: row["sizeBytes"], state: row["state"], attempt: row["attempt"],
                     errorMessage: row["errorMessage"], failureKind: row["failureKind"],
                     mediaKind: row["mediaKind"], clipName: row["clipName"], hashes: hashes,
-                    metadata: ReportMetadata(row: row), destinations: [:]
+                    metadata: ReportMetadata(row: row), destinations: [:], targetPath: row["target"]
                 ))
             }
             guard !rows.isEmpty else { return rows }
@@ -385,7 +386,8 @@ public struct JobReportSource: Sendable {
         try dbPool.read { db in
             let cursor = try Row.fetchCursor(db, sql: """
                 WITH items AS (
-                    SELECT MIN(t.relativePath) AS firstPath, t.targetBase AS base, f.clipId AS clipId,
+                    SELECT MIN(t.relativePath) AS firstPath, MIN(\(CopyTaskRecord.targetPathSQL)) AS target,
+                           t.targetBase AS base, f.clipId AS clipId,
                            c.name AS clipName, c.clipType AS clipType, MAX(f.mediaKind) AS kind,
                            COUNT(*) AS files, TOTAL(t.sizeBytes) AS bytes,
                            SUM(t.state = 'done') AS done, SUM(t.state = 'failed') AS failed
@@ -409,7 +411,7 @@ public struct JobReportSource: Sendable {
                     name: row["clipName"] ?? stem, firstPath: firstPath, targetBase: row["base"],
                     clipType: row["clipType"], mediaKind: row["kind"], files: row["files"],
                     bytes: Int64(row["bytes"] as Double), done: row["done"], failed: row["failed"],
-                    metadata: ReportMetadata(row: row)
+                    metadata: ReportMetadata(row: row), targetPath: row["target"]
                 ))
             }
         }
@@ -434,7 +436,7 @@ public struct JobReportSource: Sendable {
         return try dbPool.read { db in
             db.add(function: Self.dirname)
             let grouped = """
-                SELECT t.targetBase AS base, copyd_dirname(t.relativePath) AS dir, COUNT(*) AS files,
+                SELECT t.targetBase AS base, copyd_dirname(\(CopyTaskRecord.pathInTargetSQL)) AS dir, COUNT(*) AS files,
                        TOTAL(t.sizeBytes) AS bytes, SUM(t.state = 'done') AS done, SUM(t.state = 'failed') AS failed
                 FROM copyTask t WHERE \(sql) GROUP BY base, dir
                 """
@@ -453,7 +455,7 @@ public struct JobReportSource: Sendable {
         let (sql, args) = whereClause
         return try dbPool.read { db in
             try Row.fetchAll(db, sql: """
-                SELECT t.id, t.relativePath, t.targetBase, t.sizeBytes, t.state, t.attempt, t.errorMessage, t.failureKind
+                SELECT t.id, t.relativePath, t.targetBase, \(CopyTaskRecord.targetPathSQL) AS target, t.sizeBytes, t.state, t.attempt, t.errorMessage, t.failureKind
                 FROM copyTask t WHERE \(sql) AND t.state = 'failed'
                 ORDER BY t.targetBase, t.relativePath LIMIT ?
                 """, arguments: args + [limit]).map { row in
@@ -461,7 +463,8 @@ public struct JobReportSource: Sendable {
                     taskId: row["id"], relativePath: row["relativePath"], targetBase: row["targetBase"],
                     sizeBytes: row["sizeBytes"], state: row["state"], attempt: row["attempt"],
                     errorMessage: row["errorMessage"], failureKind: row["failureKind"],
-                    mediaKind: nil, clipName: nil, hashes: [:], metadata: nil, destinations: [:]
+                    mediaKind: nil, clipName: nil, hashes: [:], metadata: nil, destinations: [:],
+                    targetPath: row["target"]
                 )
             }
         }
