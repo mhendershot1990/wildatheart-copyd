@@ -466,7 +466,7 @@ migrations it doesn't know (it doesn't throw), so the older helper simply runs
 against the newer schema. The `schemaCompat` table (migration `v10`) says
 whether that is safe: `minReaderLevel` is the lowest reader level that can use
 the store, and each binary has its own reader level (`Migrations.readerLevel`,
-currently 1). Before migrating, the helper reads the marker read-only. If the
+currently 2). Before migrating, the helper reads the marker read-only. If the
 store needs a higher level, it prints `fatal` with code
 `store_newer_than_helper`, exits 1, and leaves the store, job queue and spool
 exactly as they were, so the newer build can pick them up again.
