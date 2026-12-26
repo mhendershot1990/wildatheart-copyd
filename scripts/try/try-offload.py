@@ -9,7 +9,7 @@ as they do under the launcher.
     try-offload.py scan   <src>
     try-offload.py plan   <src> -o plan.ndjson [--skip '*.JPG'] [--route '*.WAV=01_ORIGINALS/AUDIO'] [--default-folder F]
     try-offload.py offload <src> --dest A --dest B [--plan plan.ndjson] [--hash md5,sha256]
-                          [--verify paranoid] [--reports pdf,csv,ale] [--kill-after-bytes 1G] [--overwrite]
+                          [--verify none|paranoid] [--reports pdf,csv,ale] [--kill-after-bytes 1G] [--overwrite]
                           [--modify-source REL [--modify-after-files N]]
     try-offload.py resume [jobId ...]     # resume paused/recovered jobs (all of them without ids)
     try-offload.py retry  <jobId>
@@ -289,7 +289,7 @@ class Follower:
                 say(f"[{jid[:8]}] note {e['path']}: {e['notes']}")
             if not e.get("success"):
                 self.failures.append(e)
-                bad = [f"{d['rootPath']}: {d.get('error')}" for d in e.get("destinations", []) if not d.get("verified")]
+                bad = [f"{d['rootPath']}: {d['error']}" for d in e.get("destinations", []) if d.get("error")]
                 say(f"[{jid[:8]}] FAILED {e['path']} attempt {e.get('attempt')} "
                     f"{e.get('failureKind', '')}: {e.get('error', '')} {'; '.join(bad)}")
             elif getattr(self.args, "verbose", False):
@@ -579,7 +579,7 @@ def main(argv=None) -> int:
     s.add_argument("--label")
     s.add_argument("--plan", help="NDJSON copy plan (see `plan`)")
     s.add_argument("--hash", help="extra algorithms besides xxh64: xxh3,md5,sha1,sha256,c4")
-    s.add_argument("--verify", choices=("standard", "paranoid"), default="standard")
+    s.add_argument("--verify", choices=("none", "standard", "paranoid"), default="standard")
     s.add_argument("--max-retries", type=int, default=2)
     s.add_argument("--reports", help="pdf,csv,ale: written automatically when the job settles")
     s.add_argument("--external-ref")

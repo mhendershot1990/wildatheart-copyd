@@ -8,7 +8,7 @@ import LibraryKit
 /// what the launcher uploads to `POST /offloads/{uuid}/clip-metadata`
 /// (replacing OffShoot's Clip Awareness).
 ///
-/// - Runs against the **first verified destination** of each file (so the
+/// - Runs against the **first finished destination** of each file (so the
 ///   card can be ejected), or the source for index jobs.
 /// - One record per **media item**: every video/audio file, except that a RED
 ///   clip is probed once (its first `.R3D` segment, with the segment count)
@@ -95,8 +95,8 @@ public struct MetadataProbe: Sendable {
                        c.name AS clipName, c.clipType, c.frameCount, c.firstFrame, c.lastFrame,
                        (SELECT d.rootPath FROM copyTaskDestination ctd
                           JOIN copyDestination d ON d.id = ctd.destinationId
-                         WHERE ctd.taskId = t.id AND ctd.state = 'verified'
-                         ORDER BY d.rowid LIMIT 1) AS verifiedRoot
+                         WHERE ctd.taskId = t.id AND ctd.state IN ('verified', 'written')
+                         ORDER BY d.rowid LIMIT 1) AS copyRoot
                 FROM copyTask t
                 LEFT JOIN file f ON f.id = t.fileId
                 LEFT JOIN clip c ON c.id = f.clipId
@@ -110,7 +110,7 @@ public struct MetadataProbe: Sendable {
                 guard let kindRaw: String = row["mediaKind"], let kind = MediaKind(rawValue: kindRaw),
                       [.video, .audio, .image].contains(kind) else { continue }
                 let relativePath: String = row["relativePath"]
-                let root: String? = row["verifiedRoot"]
+                let root: String? = row["copyRoot"]
                 let url = root.map { URL(fileURLWithPath: $0).appendingPathComponent(row["target"] as String) }
                     ?? URL(fileURLWithPath: row["sourcePath"] as String)
                 let clipId: String? = row["clipId"]

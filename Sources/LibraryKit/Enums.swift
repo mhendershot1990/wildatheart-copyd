@@ -35,7 +35,7 @@ public enum ThumbState: String, Codable, Sendable, DatabaseValueConvertible {
     case failed
 }
 
-/// Status of a verified copy of a file at a destination.
+/// Status of a copy of a file at a destination.
 public enum FileInstanceStatus: String, Codable, Sendable, DatabaseValueConvertible {
     case written
     case verified
@@ -78,8 +78,10 @@ public enum JobMode: String, Codable, Sendable, DatabaseValueConvertible {
 /// in-memory source hash computed during the copy pass. `.paranoid`
 /// additionally re-reads the SOURCE file from disk after every destination
 /// has verified, and re-hashes it, to catch the source itself having changed
-/// or been misread between the original read and now.
+/// or been misread between the original read and now. `.none` only compares
+/// file sizes, so its copies end `.written`, never `.verified`.
 public enum VerifyMode: String, Codable, Sendable, DatabaseValueConvertible {
+    case none
     case standard
     case paranoid
 }
@@ -96,6 +98,7 @@ public enum TaskState: String, Codable, Sendable, DatabaseValueConvertible {
 /// Per-destination outcome of a copy task.
 public enum TaskDestinationState: String, Codable, Sendable, DatabaseValueConvertible {
     case pending
+    /// Copied with `VerifyMode.none`: the size matches, nothing was read back.
     case written
     case verified
     case failed
@@ -132,8 +135,8 @@ public enum AttributePreservation: String, Codable, Sendable, DatabaseValueConve
 /// finished the run (`.completed` or `.failed` — never written for a job
 /// that landed on `.paused`/`.cancelled`/`.suspended`, whose destinations are
 /// left `.pending` to be revisited on resume). `.completed` means every one
-/// of that destination's `copyTaskDestination` rows verified; `.failed`
-/// means at least one did not.
+/// of that destination's `copyTaskDestination` rows is `.verified` or `.written`;
+/// `.failed` means at least one is not.
 public enum DestinationStatus: String, Codable, Sendable, DatabaseValueConvertible {
     case pending
     case completed

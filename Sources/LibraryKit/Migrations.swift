@@ -27,7 +27,7 @@ import GRDB
 enum Migrations {
     /// The schema compatibility level this binary understands. Raise it (and
     /// call `requireReaderLevel` in the migration) only for a breaking change.
-    static let readerLevel = 2
+    static let readerLevel = 3
 
     /// Marks the store as unusable by binaries whose `readerLevel` is below
     /// `level`. Call from inside a breaking migration; never lowers the level.
@@ -487,6 +487,75 @@ enum Migrations {
                 t.add(column: "pathInTarget", .text)
             }
             try requireReaderLevel(2, by: "v13", db)
+        }
+
+        // wah-copyd: `verifyMode` 'none' (copies that are never read back).
+        // SQLite can't alter a CHECK or drop NOT NULL, so both are rebuilds:
+        // - `copyJob.verifyMode`'s CHECK also accepts 'none'.
+        // - `fileInstance.xxh64` is nullable: such a copy has no hash of its own.
+        // Breaking: an older helper can't decode either value.
+        migrator.registerMigration("v14") { db in
+            try db.create(table: "copyJob_new") { t in
+                t.column("id", .text).primaryKey()
+                t.column("createdAt", .datetime).notNull()
+                t.column("label", .text).notNull()
+                t.column("state", .text).notNull().check { [
+                    "scheduled", "running", "paused", "suspended", "cancelled", "failed", "completed",
+                ].contains($0) }
+                t.column("mode", .text).notNull()
+                    .check { ["offload", "index", "verify", "mhlVerify"].contains($0) }
+                t.column("sourcePath", .text).notNull()
+                t.column("sourceVolumeUUID", .text)
+                t.column("assetId", .text).references(AssetRecord.databaseTableName)
+                t.column("bytesTotal", .integer).notNull().defaults(to: 0)
+                t.column("bytesDone", .integer).notNull().defaults(to: 0)
+                t.column("filesTotal", .integer).notNull().defaults(to: 0)
+                t.column("filesDone", .integer).notNull().defaults(to: 0)
+                t.column("startedAt", .datetime)
+                t.column("finishedAt", .datetime)
+                t.column("errorSummary", .text)
+                t.column("hashAlgos", .text).notNull().defaults(to: "xxh64")
+                t.column("verifyMode", .text).notNull().defaults(to: "standard")
+                    .check { ["none", "standard", "paranoid"].contains($0) }
+                t.column("maxRetries", .integer).notNull().defaults(to: 1)
+                t.column("preserveAttributes", .text).notNull().defaults(to: "datesPerms")
+                    .check { ["none", "datesPerms", "full"].contains($0) }
+                t.column("filterJSON", .text)
+                t.column("ejectSourceWhenDone", .boolean).notNull().defaults(to: false)
+                t.column("isStaging", .boolean).notNull().defaults(to: false)
+                t.column("overwrite", .boolean).notNull().defaults(to: false)
+                t.column("frameExtensions", .text)
+            }
+            let jobColumns = """
+                id, createdAt, label, state, mode, sourcePath, sourceVolumeUUID, assetId,
+                bytesTotal, bytesDone, filesTotal, filesDone, startedAt, finishedAt, errorSummary,
+                hashAlgos, verifyMode, maxRetries, preserveAttributes, filterJSON, ejectSourceWhenDone,
+                isStaging, overwrite, frameExtensions
+                """
+            try db.execute(sql: "INSERT INTO copyJob_new (\(jobColumns)) SELECT \(jobColumns) FROM copyJob")
+            try db.drop(table: CopyJobRecord.databaseTableName)
+            try db.rename(table: "copyJob_new", to: CopyJobRecord.databaseTableName)
+
+            try db.create(table: "fileInstance_new") { t in
+                t.column("id", .text).primaryKey()
+                t.column("fileId", .text).notNull()
+                    .references(FileRecord.databaseTableName, onDelete: .cascade)
+                t.column("rootPath", .text).notNull()
+                t.column("absolutePath", .text).notNull()
+                t.column("xxh64", .text)
+                t.column("verifiedAt", .datetime)
+                t.column("status", .text).notNull()
+                    .check { ["written", "verified", "failed"].contains($0) }
+                t.column("extraHashes", .text)
+            }
+            let instanceColumns = "id, fileId, rootPath, absolutePath, xxh64, verifiedAt, status, extraHashes"
+            try db.execute(sql: """
+                INSERT INTO fileInstance_new (\(instanceColumns)) SELECT \(instanceColumns) FROM fileInstance
+                """)
+            try db.drop(table: FileInstanceRecord.databaseTableName)
+            try db.rename(table: "fileInstance_new", to: FileInstanceRecord.databaseTableName)
+            try db.create(index: "idx_instance_file", on: FileInstanceRecord.databaseTableName, columns: ["fileId"])
+            try requireReaderLevel(3, by: "v14", db)
         }
 
         return migrator

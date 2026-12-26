@@ -226,6 +226,26 @@ final class ExistingTargetTests: XCTestCase {
         XCTAssertEqual(leftovers(in: dest), [])
     }
 
+    /// `VerifyMode.none`: refused without `overwrite`; with it, the original
+    /// only goes once the new copy has the right size.
+    func testUnverifiedCopyAndExistingTargets() throws {
+        let source = try writeSource(size: 2 * chunk)
+        let existing = try writeExisting()
+        let config = CopyEngineConfig(chunkSize: chunk)
+
+        let refused = copy(source, overwrite: false, config: config, verifyMode: .none)
+        XCTAssertEqual(refused.destinationResults.first?.failureKind, .targetExists)
+        XCTAssertEqual(try Data(contentsOf: existing), original)
+
+        let short = CopyEngineConfig(chunkSize: chunk, preVerifyHook: { truncate($0.path, 10) })
+        XCTAssertEqual(copy(source, overwrite: true, config: short, verifyMode: .none).destinationResults.map(\.state), [.failed])
+        XCTAssertEqual(try Data(contentsOf: existing), original)
+
+        XCTAssertEqual(copy(source, overwrite: true, config: config, verifyMode: .none).destinationResults.map(\.state), [.written])
+        XCTAssertTrue(FileManager.default.contentsEqual(atPath: source.path, andPath: existing.path))
+        XCTAssertEqual(leftovers(in: dest), [])
+    }
+
     func testVerifyFailureWithoutOverwriteRemovesTheBadCopy() throws {
         let source = try writeSource(size: 2 * chunk)
         let config = CopyEngineConfig(chunkSize: chunk, preVerifyHook: { url in

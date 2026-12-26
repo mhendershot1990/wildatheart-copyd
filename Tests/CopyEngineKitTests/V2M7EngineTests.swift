@@ -56,8 +56,7 @@ final class V2M7EngineTests: XCTestCase {
         }
     }
 
-    /// 3 scheduled jobs, `maxConcurrentJobs: 1` (so B/C stay strictly queued
-    /// behind running A regardless of volume disjointness), moving job C
+    /// 3 scheduled jobs (B/C queued behind running A), moving job C
     /// ("#3") to the front of the queue must make it run before job B once A
     /// finishes — verified both via `scheduledQueueOrder()` (the test-only
     /// introspection accessor added alongside `moveScheduledJob`) and via
@@ -66,7 +65,7 @@ final class V2M7EngineTests: XCTestCase {
         let bundle = try makeBundle()
         let gate = ChunkGate(triggerAt: 1)
         let config = CopyEngineConfig(
-            chunkSize: 256 * 1024, maxConcurrentFiles: 1, maxConcurrentJobs: 1, onChunk: { gate.onChunk() }
+            chunkSize: 256 * 1024, maxConcurrentFiles: 1, onChunk: { gate.onChunk() }
         )
         let engine = CopyEngine(bundle: bundle, config: config)
 
@@ -130,7 +129,7 @@ final class V2M7EngineTests: XCTestCase {
 
     /// Moving a job that's currently RUNNING (not merely scheduled) must be
     /// a no-op — `moveScheduledJob` only ever touches `queue`, never
-    /// `runningJobIds`.
+    /// the running job.
     func testMoveScheduledJobIsNoOpForARunningJob() async throws {
         let bundle = try makeBundle()
         let gate = ChunkGate(triggerAt: 1)

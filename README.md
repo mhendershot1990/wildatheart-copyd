@@ -7,10 +7,12 @@ and drives over newline-delimited JSON on stdin/stdout.
 What it does:
 
 - Copies a card or folder to one or more destinations from a single read of the
-  source, then verifies every destination byte-for-byte.
+  source, then verifies every destination byte-for-byte (unless the job asks
+  for `none`, see "Verify modes").
 - Hashes with xxh64 always, plus optional xxh3, MD5, SHA-1, SHA-256 and C4.
-  Standard or paranoid verify (paranoid re-reads the source too).
-- Writes ASC-MHL v2 manifests and keeps a durable job queue.
+  Verify mode `none`, `standard` or `paranoid`.
+- Writes ASC-MHL v2 manifests and keeps a durable job queue that runs one
+  job at a time.
 - Supports pause, resume, cancel and retry, and recovers after a crash.
 - **Resumes interrupted files from where they stopped** rather than from
   byte 0. Every 256 MiB it flushes the partial files and records a
@@ -178,13 +180,13 @@ Requests are handled concurrently, so match responses to requests by `id`.
 | `hello` | none | protocol, version, home, spool, pid, supported hash algorithms, `reportFormats` |
 | `status` | none | queue order, active jobs, number of spool files waiting |
 | `scan` | `source`, `filter?`, `frameExtensions?` (see "Frame sequences") | summary: `fileCount`, `totalBytes`, `clipCount`, `vendor`, `reelName`, `isCameraCard`, `kinds`, `manifestPath`. The file list stays in the NDJSON manifest; it never goes over the pipe. |
-| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`standard`, `paranoid`), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `overwrite?` (default false; see "Existing target files"), `frameExtensions?` (see "Frame sequences"), `externalRef?`, `metadata?`, `reports?` (`["pdf", "csv", "ale"]`, default none; see "Reports"), `start?` (default true) | job detail, including destination ids |
+| `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`none`, `standard`, `paranoid`; default `standard`; see "Verify modes"), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `overwrite?` (default false; see "Existing target files"), `frameExtensions?` (see "Frame sequences"), `externalRef?`, `metadata?`, `reports?` (`["pdf", "csv", "ale"]`, default none; see "Reports"), `start?` (default true) | job detail, including destination ids |
 | `pause`, `resume`, `cancel` | `jobId` | job detail |
 | `retry` | `jobId` (a paused, suspended or failed job) | job detail. Only failed and unfinished files run again. |
 | `rerun` | `jobId`, `label?`, `externalRef?`, `reports?`, `overwrite?` (default: the original's), `start?` | new job with the original job's settings, including its plan targets, `frameExtensions` and `reports`. Into the same destinations the original's copies are already there, so without `overwrite` every file is refused (`target_exists`). |
-| `verify` | `jobId` | new job that re-hashes every verified copy the earlier job made |
+| `verify` | `jobId` | new job that re-hashes every copy the earlier job made and compares it with the source hashes. A copy made with `none` that matches counts as verified in the library from then on; the earlier job's transfer log doesn't change. |
 | `mhlVerify` | `manifestPath`, `label?` | new job that checks a folder against its ASC-MHL history or an MHL v1 file |
-| `moveJob` | `jobId`, `direction` (`up`, `down`) | queue order |
+| `moveJob` | `jobId`, `direction` (`up`, `down`) | queue order (see "Queue") |
 | `jobs` | `limit?` | recent jobs |
 | `job` | `jobId` | job detail |
 | `transferLog` | `jobId` | rewrites the transfer log and returns `transferLogPath` |
@@ -207,13 +209,13 @@ that job.
 | `jobAccepted` | a job was created |
 | `jobState` | a job's state changed (`scheduled`, `running`, `paused`, `suspended`, `cancelled`, `completed`, `failed`). `completed` is sent only after MHL manifests are on disk. |
 | `progress` | at most 4 per second per job, plus one per finished file |
-| `fileFinished` | a file finished a copy and verify attempt. Includes source hashes and each destination's result. On failure it includes `failureKind`: `source_changed`, `source_read_error`, `source_manifest_mismatch`, `source_open_error`, `destination`, `paranoid_mismatch` or `target_exists` (every failed destination already had a file at the target path; see "Existing target files"). `resumedFromOffset` is set if the file continued from a checkpoint, and `notes` explains a rejected checkpoint. |
+| `fileFinished` | a file finished a copy and verify attempt. Includes source hashes and each destination's result: `{"id", "rootPath", "verified", "error"?}`. With verify mode `none`, a good copy has `verified: false` and no `error`. On failure it includes `failureKind`: `source_changed`, `source_read_error`, `source_manifest_mismatch`, `source_open_error`, `destination`, `paranoid_mismatch` or `target_exists` (every failed destination already had a file at the target path; see "Existing target files"). `resumedFromOffset` is set if the file continued from a checkpoint, and `notes` explains a rejected checkpoint. |
 | `jobCompleted` | a completed or failed job's transfer log is written (`transferLogPath`) |
 | `metadataReady` | clip metadata for a finished offload/index job is written (`metadataPath`, `counts`) |
 | `reportsReady` | reports were written, by the `report` command (`trigger: "command"`) or automatically after `metadataReady` for a job started with `reports` (`trigger: "jobCompleted"`). Lists every file written; see "Reports". Not spooled. |
 | `memoryPressure` | the buffer budget shrank or recovered (`level`: `normal`, `warning`, `critical`) |
 | `volumeRemoved` | a running job's volume unmounted; the job is suspended |
-| `autoResumed` | a suspended job's volumes are all back; the job was resumed |
+| `autoResumed` | a suspended job's volumes are all back; the job is queued again |
 | `shutdown`, `fatal`, `internalError` | lifecycle and diagnostics |
 
 `fatal` means the helper can't start; it exits 1 right after. Its `code` is
@@ -222,6 +224,27 @@ change; the line also has `storeMinReaderLevel`, `helperReaderLevel`,
 `helperVersion`, `setBy` and `unknownMigrations`, and the store is left
 untouched; see "Schema compatibility"), `state_unavailable` (the state
 directory or store can't be opened) or `startup_failed`.
+
+### Queue
+
+Jobs of every kind run one at a time, in queue order. A new, resumed, retried or
+auto-resumed job goes to the end of the queue; `moveJob` moves a waiting job. A
+job that is paused, suspended (drive unplugged), failed or cancelled lets the
+next one start.
+
+### Verify modes
+
+| `verifyMode` | After writing each copy | Copy's state |
+|---|---|---|
+| `none` | compares its file size only; the copy is not read back | `written` |
+| `standard` | reads it back and compares checksums | `verified` |
+| `paranoid` | the same, then reads the source again too | `verified` |
+
+A copy that doesn't match is removed and fails with `failureKind`
+`destination`, in every mode. The source is hashed while it is copied in every mode.
+
+**A copy made with `none` is never reported as verified.** Its job still ends
+`completed`, but the job writes no ASC-MHL, and reports say "Copied, not verified".
 
 ### Frame sequences
 
@@ -251,7 +274,8 @@ job was started with `overwrite: true`** (job detail echoes `overwrite`).
 - **`overwrite: true` (safe replace):** at rename time the existing file is
   renamed aside to `.<name>.wah-replaced-<tag>` in the same folder (`<tag>`:
   first 8 characters of the task id), the new copy takes its name and is
-  verified. Only once it verifies is the backup deleted. On a verify failure,
+  verified. Only once it verifies is the backup deleted (with verify mode
+  `none`: once its size matches). On a verify failure,
   paranoid source mismatch, pause/cancel during verify, or any other failure,
   the backup is renamed back over the new copy. Directories are never replaced.
 - **Pause during verify (large files):** the new copy goes back to
@@ -262,7 +286,7 @@ job was started with `overwrite: true`** (job detail echoes `overwrite`).
 - **Crash mid-replace:** a backup can be left behind. Startup recovery puts
   back every backup belonging to an unfinished task of the job, and each
   task's next attempt restores its own backup before it starts.
-- **Retries** may replace a copy the same task already verified at that path
+- **Retries** may replace a copy the same task already finished at that path
   in an earlier attempt of the same job, without `overwrite`. A copy that
   fails verification is removed rather than left at the final name.
 
@@ -288,6 +312,9 @@ NDJSON:
 1. A header: job, source, hash algorithms, verify mode, destinations, `externalRef`.
 2. One line per file:
    `{"path", "size", "state", "attempt", "source": {algo: hash}, "destinations": {destId: {"state", "xxh64"}}, "error"?, "failureKind"?}`
+   A destination's `state` is `pending`, `written` (copied with verify mode
+   `none`, **not verified**), `verified` or `failed`. `xxh64` is the hash read
+   back from that copy, so a `written` one has none.
 3. A footer: `{"summary": {"files", "done", "failed", "pending", "bytesDone"}}`
 
 It is written from a database cursor, so memory use doesn't depend on how many
@@ -330,7 +357,7 @@ file and passes `planPath` to `startJob`:
   `plan: {entries, registeredFiles, taskFiles, notCopied, unplannedFiles, …}`.
 - Transfer-log lines carry `target`.
 - Each target folder gets its own ASC-MHL history (`<targetFolder>/ascmhl`),
-  with paths relative to that folder.
+  with paths relative to that folder (none with verify mode `none`).
 
 ### Reports (PDF, CSV, ALE)
 
@@ -339,7 +366,7 @@ one job:
 
 - **PDF** offload report (US Letter, landscape): summary (job, card, timing
   and throughput, totals, checksums, verify mode, metadata coverage, each
-  destination with its verified/failed counts and ASC-MHL generations), then
+  destination with its verified/not verified/failed counts and ASC-MHL generations), then
   failures (first 200), clips & media (one row per clip or loose video/audio
   file with codec, resolution, fps, duration, start TC, reel and copy status;
   first 2,500), folders (first 1,000) and, **only for jobs of up to 2,000
@@ -387,7 +414,7 @@ Written to `<home>/metadata/<jobId>.ndjson` after every offload or index
 job. The launcher uploads it to the server's
 `POST /offloads/{uuid}/clip-metadata`.
 
-**What gets probed** (on the first verified destination, so the card can
+**What gets probed** (on the first finished destination, so the card can
 already be ejected):
 - every video and audio file
 - a RED clip once: its first `.R3D` segment, recorded with the segment count
@@ -466,7 +493,7 @@ migrations it doesn't know (it doesn't throw), so the older helper simply runs
 against the newer schema. The `schemaCompat` table (migration `v10`) says
 whether that is safe: `minReaderLevel` is the lowest reader level that can use
 the store, and each binary has its own reader level (`Migrations.readerLevel`,
-currently 2). Before migrating, the helper reads the marker read-only. If the
+currently 3). Before migrating, the helper reads the marker read-only. If the
 store needs a higher level, it prints `fatal` with code
 `store_newer_than_helper`, exits 1, and leaves the store, job queue and spool
 exactly as they were, so the newer build can pick them up again.
@@ -486,7 +513,8 @@ the first build that includes it.
 
 ## ASC-MHL note
 
-Every finished offload job (completed or failed) writes an [ASC-MHL](https://github.com/ascmitc/mhl)
+Every finished offload job (completed or failed), except with verify mode
+`none`, writes an [ASC-MHL](https://github.com/ascmitc/mhl)
 generation manifest (`ascmhl/NNNN_<dest>_<timestamp>.mhl`) to each destination
 root, listing every file verified there with its relative path, size, hashes and
 hash date. When some files failed, the destination stays `failed` but still gets
@@ -508,9 +536,7 @@ Everything below was added after v1, across milestones V2-M1 through V2-M7 (the
 final milestone):
 
 - **Multi-hash + verify modes**: beyond the always-on xxh64, a job can also
-  compute xxh3, MD5, SHA-1, SHA-256, and/or C4 per file; `.standard` verify
-  checks every destination against the in-memory source hash, `.paranoid` also
-  re-reads the source from disk afterward to catch it having changed mid-copy.
+  compute xxh3, MD5, SHA-1, SHA-256, and/or C4 per file; see "Verify modes".
 - **ASC-MHL v2 manifests** at every destination (for the files verified there), plus a legacy MHL v1
   export, plus **"Verify MHL…"** — checking files on disk against an external
   ASC-MHL folder or `.mhl` file, with no dependency on this library's own
@@ -528,9 +554,6 @@ final milestone):
   its own `fileInstance` rows, and its own MHL manifest); a job can configure
   how many total attempts a failed file gets; include/exclude glob filters and
   a hidden-file skip narrow what a source scan registers at all.
-- **Parallel jobs**: up to `maxConcurrentJobs` jobs run at once, provided their
-  source/destination volume sets are pairwise disjoint — never two jobs
-  fighting over the same physical disk.
 - **Settings**: an app-wide `Settings` scene (Cmd-,) for the operator name (MHL
   creator info), every new-offload default, copy-engine performance tunables,
   and the notification toggles below.
