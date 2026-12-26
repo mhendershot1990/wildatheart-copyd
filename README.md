@@ -192,6 +192,9 @@ Requests are handled concurrently, so match responses to requests by `id`.
 | `report` | `jobId`, `formats?` (default all: `pdf`, `csv`, `ale`), `outputDir?` (default `<home>/reports/<jobId>`), `targetBase?` (one target folder only), `nextToMHL?` (default false) | renders reports for a finished job: `{jobId, reports: [...], metadataRecords}` (same shape as `reportsReady`). `invalid_state` while the job is running or queued. |
 | `shutdown` | none | pauses jobs, then exits |
 
+`scan` and `startJob` fail (code `failed`) if any folder in the source can't be
+read; the message names the folder. macOS's own locked system folders are skipped.
+
 `externalRef` is the client's id for the job (for wildatheart, the server's
 offload uuid). `metadata` is any JSON object. Both are echoed on every event for
 that job.

@@ -52,6 +52,37 @@ final class FileScannerTests: XCTestCase {
         XCTAssertEqual(scanned.map(\.relativePath), ["a.mov", "b.mov", "sub/c.mov"], "junk must be skipped, order must be deterministic")
     }
 
+    /// A folder that can't be opened stops the scan and is named in the error.
+    func testUnreadableFolderStopsTheScan() throws {
+        let root = try makeTempDir()
+        try Data("x".utf8).write(to: root.appendingPathComponent("a.mov"))
+        _ = try makeLockedFolder("CLIPS", in: root)
+
+        XCTAssertThrowsError(try FileScanner.scan(root: root)) { error in
+            let path = (error as? UnreadableFolderError)?.path ?? ""
+            XCTAssertTrue(path.hasSuffix("/\(root.lastPathComponent)/CLIPS"), path)
+        }
+    }
+
+    /// Mac drives always have these locked folders; they must not stop a scan.
+    func testLockedMacSystemFoldersAreSkipped() throws {
+        let root = try makeTempDir()
+        try Data("x".utf8).write(to: root.appendingPathComponent("a.mov"))
+        _ = try makeLockedFolder(".DocumentRevisions-V100", in: root)
+        _ = try makeLockedFolder(".TemporaryItems", in: root)
+
+        XCTAssertEqual(try FileScanner.scan(root: root).map(\.relativePath), ["a.mov"])
+    }
+
+    private func makeLockedFolder(_ name: String, in root: URL) throws -> URL {
+        let fm = FileManager.default
+        let folder = root.appendingPathComponent(name, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: folder.path)
+        addTeardownBlock { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        return folder
+    }
+
     func testMediaKindClassification() throws {
         let root = try makeTempDir()
         let names = ["clip.mov", "photo.jpg", "sound.wav", "notes.xml", "misc.bin"]
