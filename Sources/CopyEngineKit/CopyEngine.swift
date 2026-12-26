@@ -485,8 +485,13 @@ public actor CopyEngine {
         let now = Date()
 
         let manifestPaths = Set(manifest.entries.map(\.relativePath))
-        let scanned = (try? FileScanner.scan(root: root)) ?? []
-        let extraPaths = scanned.map(\.relativePath).filter { !manifestPaths.contains($0) }.sorted()
+        let extrasNote: String?
+        do {
+            let scanned = try FileScanner.scan(root: root)
+            extrasNote = Self.extrasSummary(scanned.map(\.relativePath).filter { !manifestPaths.contains($0) }.sorted())
+        } catch {
+            extrasNote = "Couldn't check for files not in the manifest. \(error)"
+        }
         let algosUsed = Set(manifest.entries.flatMap { Array($0.hashes.keys) })
 
         try bundle.dbPool.write { db in
@@ -500,7 +505,7 @@ public actor CopyEngine {
                 assetId: nil,
                 bytesTotal: manifest.entries.reduce(Int64(0)) { $0 + ($1.sizeBytes ?? 0) },
                 filesTotal: manifest.entries.count,
-                errorSummary: Self.extrasSummary(extraPaths),
+                errorSummary: extrasNote,
                 hashAlgos: HashAlgoCSV.join(Array(algosUsed))
             ).insert(db)
 

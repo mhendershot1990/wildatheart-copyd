@@ -28,6 +28,17 @@ public struct ScannedFile: Sendable, Equatable {
     }
 }
 
+/// A folder that couldn't be listed. The scan stops: its files would
+/// otherwise be missing from the offload with nothing to show for it.
+public struct UnreadableFolderError: Error, Equatable, CustomStringConvertible {
+    public let path: String
+    public let reason: String
+
+    public var description: String {
+        "Can't read the folder \(path): \(reason) Check the card or drive, and that you have permission to open the folder, then scan again."
+    }
+}
+
 /// Walks a source tree (a camera card volume or an arbitrary folder) and produces a
 /// deterministic, filtered list of files ready to become `file` rows.
 public enum FileScanner {
@@ -35,6 +46,7 @@ public enum FileScanner {
     /// bookkeeping, not media.
     private static let skipNames: Set<String> = [
         ".DS_Store", ".Spotlight-V100", ".fseventsd", ".Trashes",
+        ".DocumentRevisions-V100", ".TemporaryItems", // macOS locks these on its own drives
     ]
 
     /// Directory name that, wherever it appears, is entirely skipped (ASC-MHL hash
@@ -71,8 +83,8 @@ public enum FileScanner {
     /// name within each call. Each directory listing is read inside its own
     /// `autoreleasepool`: `FileManager`/`URL` objects are autoreleased, and on
     /// a background thread with no drained pool a 250k-file walk otherwise
-    /// retained ~1 GB of them until the thread exited. Unreadable
-    /// subdirectories are skipped (as the old enumerator's error handler did).
+    /// retained ~1 GB of them until the thread exited. Throws
+    /// `UnreadableFolderError` at the first folder it can't list.
     public static func walk(
         root: URL,
         filter: FileFilter? = nil,
@@ -87,9 +99,14 @@ public enum FileScanner {
             var subdirectories: [(url: URL, relative: String)] = []
 
             try autoreleasepool {
-                guard let entries = try? FileManager.default.contentsOfDirectory(
-                    at: directoryURL, includingPropertiesForKeys: resourceKeys, options: []
-                ) else { return }
+                let entries: [URL]
+                do {
+                    entries = try FileManager.default.contentsOfDirectory(
+                        at: directoryURL, includingPropertiesForKeys: resourceKeys, options: []
+                    )
+                } catch {
+                    throw UnreadableFolderError(path: directoryURL.path, reason: error.localizedDescription)
+                }
 
                 for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                     let name = url.lastPathComponent

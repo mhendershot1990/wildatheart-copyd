@@ -57,7 +57,11 @@ public enum CardScan {
         let url = manifestsDir.appendingPathComponent("\(UUID().uuidString.lowercased()).ndjson")
         FileManager.default.createFile(atPath: url.path, contents: nil)
         let handle = try FileHandle(forWritingTo: url)
-        defer { try? handle.close() }
+        var finished = false
+        defer {
+            try? handle.close()
+            if !finished { try? FileManager.default.removeItem(at: url) }
+        }
         var buffer = BufferedLines(handle: handle)
 
         var header: JSONObject = [
@@ -95,6 +99,7 @@ public enum CardScan {
         }
         try buffer.append(["summary": ["files": fileCount, "bytes": totalBytes, "clips": clipCount]])
         try buffer.flush()
+        finished = true
 
         return Result(
             manifestURL: url, fileCount: fileCount, totalBytes: totalBytes, clipCount: clipCount,

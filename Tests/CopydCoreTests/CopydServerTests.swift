@@ -71,6 +71,28 @@ final class CopydServerTests: XCTestCase {
         XCTAssertEqual(lines[2]["clip"] as? String, "A001_C001")
     }
 
+    /// Neither a scan nor a copy may go ahead without the files in a folder it can't open.
+    func testUnreadableFolderFailsScanAndStartJob() async throws {
+        let fm = FileManager.default
+        let locked = fixture.card.appendingPathComponent("LOCKED", isDirectory: true)
+        try fm.createDirectory(at: locked, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+        let collector = LineCollector()
+        let server = try await openServer(collector)
+
+        let scan = try await server.request(collector, id: "s", cmd: "scan", params: ["source": fixture.card.path])
+        XCTAssertFalse(scan.ok)
+        let message = (scan["error"] as? JSONObject)?["message"] as? String ?? ""
+        XCTAssertTrue(message.contains(locked.path), message)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: fixture.home.manifests.path), [], "no partial manifest left behind")
+
+        let start = try await server.request(collector, id: "j", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.root.appendingPathComponent("out").path], "label": "A001",
+        ])
+        XCTAssertFalse(start.ok)
+    }
+
     // MARK: - Offload end to end
 
     func testOffloadCompletesWritesTransferLogAndSpools() async throws {
