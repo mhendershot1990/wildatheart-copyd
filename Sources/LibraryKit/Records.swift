@@ -420,13 +420,22 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
     /// failed for a classifiable reason (`source_changed`, …); `nil` otherwise.
     public var failureKind: String?
     /// wah-copyd (`v9` migration, copy plans): folder under each destination
-    /// root this file is written into; the card-relative path is kept under
-    /// it. `nil` = the destination root itself (no plan).
+    /// root this file is written into. `nil` = the destination root itself
+    /// (no plan).
     public var targetBase: String?
+    /// wah-copyd (`v13` migration): the path under `targetBase` when the plan
+    /// drops some of the source's folders. `nil` = `relativePath`.
+    public var pathInTarget: String?
 
-    /// Path under each destination root: `targetBase/relativePath`.
+    /// `pathInTarget`, or `relativePath` if it is kept, of a `copyTask t`.
+    public static let pathInTargetSQL = "COALESCE(t.pathInTarget, t.relativePath)"
+    /// `destinationRelativePath` of a `copyTask t`.
+    public static let targetPathSQL = "COALESCE(t.targetBase || '/', '') || \(pathInTargetSQL)"
+
+    /// Path under each destination root.
     public var destinationRelativePath: String {
-        targetBase.map { $0 + "/" + relativePath } ?? relativePath
+        let path = pathInTarget ?? relativePath
+        return targetBase.map { $0 + "/" + path } ?? path
     }
 
     public init(
@@ -442,7 +451,8 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
         errorMessage: String? = nil,
         extraHashes: String? = nil,
         failureKind: String? = nil,
-        targetBase: String? = nil
+        targetBase: String? = nil,
+        pathInTarget: String? = nil
     ) {
         self.id = id
         self.jobId = jobId
@@ -457,6 +467,7 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
         self.extraHashes = extraHashes
         self.failureKind = failureKind
         self.targetBase = targetBase
+        self.pathInTarget = pathInTarget
     }
 }
 

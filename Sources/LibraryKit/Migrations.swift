@@ -27,7 +27,7 @@ import GRDB
 enum Migrations {
     /// The schema compatibility level this binary understands. Raise it (and
     /// call `requireReaderLevel` in the migration) only for a breaking change.
-    static let readerLevel = 1
+    static let readerLevel = 2
 
     /// Marks the store as unusable by binaries whose `readerLevel` is below
     /// `level`. Call from inside a breaking migration; never lowers the level.
@@ -477,6 +477,16 @@ enum Migrations {
             try db.alter(table: CopyJobRecord.databaseTableName) { t in
                 t.add(column: "frameExtensions", .text)
             }
+        }
+
+        // wah-copyd: `copyTask.pathInTarget` — a target path that keeps only
+        // part of the source path. Breaking: an older helper ignores it and
+        // would copy a queued job's files to the wrong place.
+        migrator.registerMigration("v13") { db in
+            try db.alter(table: CopyTaskRecord.databaseTableName) { t in
+                t.add(column: "pathInTarget", .text)
+            }
+            try requireReaderLevel(2, by: "v13", db)
         }
 
         return migrator

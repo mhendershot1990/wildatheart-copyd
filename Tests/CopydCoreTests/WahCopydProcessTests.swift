@@ -62,7 +62,7 @@ final class WahCopydProcessTests: XCTestCase {
         try bundle.dbPool.write { db in
             try db.execute(sql: """
                 INSERT INTO grdb_migrations (identifier) VALUES ('v99_future');
-                UPDATE schemaCompat SET minReaderLevel = 2, setBy = 'v99_future' WHERE id = 1;
+                UPDATE schemaCompat SET minReaderLevel = 3, setBy = 'v99_future' WHERE id = 1;
                 """)
         }
         try bundle.dbPool.close()
@@ -79,8 +79,8 @@ final class WahCopydProcessTests: XCTestCase {
 
         let fatal = try LineReader(handle: output.fileHandleForReading).next { $0["event"] as? String == "fatal" }
         XCTAssertEqual(fatal["code"] as? String, "store_newer_than_helper")
-        XCTAssertEqual(fatal["storeMinReaderLevel"] as? Int, 2)
-        XCTAssertEqual(fatal["helperReaderLevel"] as? Int, 1)
+        XCTAssertEqual(fatal["storeMinReaderLevel"] as? Int, 3)
+        XCTAssertEqual(fatal["helperReaderLevel"] as? Int, 2)
         process.waitUntilExit()
         XCTAssertEqual(process.terminationStatus, 1)
         XCTAssertEqual(try Data(contentsOf: dbURL), before)
