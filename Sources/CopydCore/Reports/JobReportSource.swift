@@ -114,13 +114,16 @@ public struct ReportMediaItem: Sendable {
     public var bytes: Int64
     public var done: Int
     public var failed: Int
+    /// Files with a copy that was never read back (`verifyMode` `none`).
+    public var unverified: Int
     public var metadata: ReportMetadata?
 
     /// The first file's path under the destination root.
     public var targetPath: String
     public var statusText: String {
         if failed > 0 { return "FAILED (\(failed))" }
-        return done == files ? "OK" : "\(files - done) pending"
+        if done < files { return "\(files - done) pending" }
+        return unverified > 0 ? "Copied, not verified" : "OK"
     }
 }
 
@@ -147,6 +150,9 @@ public struct ReportSummary: Sendable {
         public var status: String
         public var verifiedFiles: Int
         public var verifiedBytes: Int64
+        /// Copied, but never read back (`verifyMode` `none`).
+        public var unverifiedFiles: Int
+        public var unverifiedBytes: Int64
         public var failedFiles: Int
         /// ASC-MHL generation files found for this destination (per target
         /// folder), capped.
@@ -231,17 +237,19 @@ public struct JobReportSource: Sendable {
                 }
             }
 
-            var perDest: [String: (verified: Int, bytes: Int64, failed: Int)] = [:]
+            var perDest: [String: (verified: Int, bytes: Int64, unverified: Int, unverifiedBytes: Int64, failed: Int)] = [:]
             for row in try Row.fetchAll(db, sql: """
                 SELECT d.destinationId, d.state, COUNT(*) AS n, TOTAL(t.sizeBytes) AS b
                 FROM copyTask t JOIN copyTaskDestination d ON d.taskId = t.id
                 WHERE \(sql) GROUP BY d.destinationId, d.state
                 """, arguments: args) {
                 let id: String = row["destinationId"]
-                var entry = perDest[id] ?? (0, 0, 0)
+                var entry = perDest[id] ?? (0, 0, 0, 0, 0)
                 switch row["state"] as String {
                 case TaskDestinationState.verified.rawValue:
                     entry.verified += row["n"] as Int; entry.bytes += Int64(row["b"] as Double)
+                case TaskDestinationState.written.rawValue:
+                    entry.unverified += row["n"] as Int; entry.unverifiedBytes += Int64(row["b"] as Double)
                 case TaskDestinationState.failed.rawValue:
                     entry.failed += row["n"] as Int
                 default: break
@@ -266,10 +274,11 @@ public struct JobReportSource: Sendable {
             }
 
             let reportDestinations = destinations.map { dest -> ReportSummary.Destination in
-                let counts = perDest[dest.id] ?? (0, 0, 0)
+                let counts = perDest[dest.id] ?? (0, 0, 0, 0, 0)
                 return ReportSummary.Destination(
                     id: dest.id, rootPath: dest.rootPath, status: dest.status.rawValue,
-                    verifiedFiles: counts.verified, verifiedBytes: counts.bytes, failedFiles: counts.failed,
+                    verifiedFiles: counts.verified, verifiedBytes: counts.bytes,
+                    unverifiedFiles: counts.unverified, unverifiedBytes: counts.unverifiedBytes, failedFiles: counts.failed,
                     mhlGenerations: Self.mhlGenerations(root: dest.rootPath, bases: bases, cap: 12)
                 )
             }
@@ -390,7 +399,9 @@ public struct JobReportSource: Sendable {
                            t.targetBase AS base, f.clipId AS clipId,
                            c.name AS clipName, c.clipType AS clipType, MAX(f.mediaKind) AS kind,
                            COUNT(*) AS files, TOTAL(t.sizeBytes) AS bytes,
-                           SUM(t.state = 'done') AS done, SUM(t.state = 'failed') AS failed
+                           SUM(t.state = 'done') AS done, SUM(t.state = 'failed') AS failed,
+                           SUM(EXISTS (SELECT 1 FROM copyTaskDestination d
+                                       WHERE d.taskId = t.id AND d.state = 'written')) AS unverified
                     FROM copyTask t
                     JOIN file f ON f.id = t.fileId
                     LEFT JOIN clip c ON c.id = f.clipId
@@ -411,7 +422,7 @@ public struct JobReportSource: Sendable {
                     name: row["clipName"] ?? stem, firstPath: firstPath, targetBase: row["base"],
                     clipType: row["clipType"], mediaKind: row["kind"], files: row["files"],
                     bytes: Int64(row["bytes"] as Double), done: row["done"], failed: row["failed"],
-                    metadata: ReportMetadata(row: row), targetPath: row["target"]
+                    unverified: row["unverified"], metadata: ReportMetadata(row: row), targetPath: row["target"]
                 ))
             }
         }

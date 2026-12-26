@@ -151,6 +151,92 @@ final class CopydServerTests: XCTestCase {
         XCTAssertEqual(detail.result["filesDone"] as? Int, 4)
     }
 
+    // MARK: - Verify mode `none`
+
+    private func logFiles(_ completed: JSONObject) throws -> [JSONObject] {
+        try String(contentsOfFile: try XCTUnwrap(completed["transferLogPath"] as? String), encoding: .utf8)
+            .split(separator: "\n").map { try JSONLine.decode(String($0)) }.filter { $0["path"] != nil }
+    }
+
+    /// Nothing about a `none` job may say "verified"; the `verify` command then
+    /// reads the copies back, and only that verifies them.
+    func testVerifyModeNoneNeverReportsVerified() async throws {
+        let collector = LineCollector()
+        let server = try await openServer(collector)
+        let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001",
+            "hashAlgos": ["md5"], "verifyMode": "none", "reports": ["csv", "ale"],
+        ])
+        let jobId = try XCTUnwrap(started.result["jobId"] as? String)
+        let completed = try await collector.waitFor { $0["event"] as? String == "jobCompleted" }
+        XCTAssertEqual(completed["state"] as? String, "completed")
+        XCTAssertEqual((completed["destinations"] as? [JSONObject])?.first?["status"] as? String, "completed")
+
+        let files = try logFiles(completed)
+        XCTAssertEqual(files.count, 4)
+        for file in files {
+            XCTAssertEqual(file["state"] as? String, "done")
+            XCTAssertEqual(Set((file["source"] as? JSONObject ?? [:]).keys), ["xxh64", "md5"])
+            let copy = try XCTUnwrap((file["destinations"] as? [String: JSONObject])?.values.first)
+            XCTAssertEqual(copy as? [String: String], ["state": "written"], "no hash: it was never read back")
+        }
+        for event in collector.events("fileFinished") {
+            XCTAssertEqual(event["success"] as? Bool, true)
+            let copy = try XCTUnwrap((event["destinations"] as? [JSONObject])?.first)
+            XCTAssertEqual(copy["verified"] as? Bool, false)
+            XCTAssertNil(copy["error"])
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.destination("nas") + "/ascmhl"))
+
+        let ready = try await collector.waitFor { $0["event"] as? String == "reportsReady" }
+        for report in try XCTUnwrap(ready["reports"] as? [JSONObject]) {
+            let text = try String(contentsOfFile: try XCTUnwrap(report["path"] as? String), encoding: .utf8)
+            XCTAssertTrue(text.contains(report["format"] as? String == "csv" ? ",0,written," : "Copied, not verified"), text)
+        }
+
+        func copies() async throws -> [FileInstanceRecord] {
+            try await server.bundle.dbPool.read { db in try FileInstanceRecord.fetchAll(db) }
+        }
+        var rows = try await copies()
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertTrue(rows.allSatisfy { $0.status == .written && $0.xxh64 == nil && $0.verifiedAt == nil })
+
+        let verify = try await server.request(collector, id: "2", cmd: "verify", params: ["jobId": jobId])
+        try await collector.waitFor {
+            $0["event"] as? String == "jobCompleted" && $0["jobId"] as? String == verify.result["jobId"] as? String
+        }
+        rows = try await copies()
+        XCTAssertTrue(rows.allSatisfy { $0.status == .verified && $0.xxh64 != nil && $0.verifiedAt != nil })
+    }
+
+    /// A short copy fails and is removed; `retry` copies only that file again.
+    func testVerifyModeNoneFailsOnWrongSizeAndRetries() async throws {
+        let failOnce = FailOnce(matching: "A001_C001_002.R3D")
+        var config = CopyEngineConfig()
+        config.preVerifyHook = { if failOnce.shouldFail($0) { truncate($0.path, 100) } }
+        let collector = LineCollector()
+        let server = try await openServer(collector, config: config)
+        let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
+            "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001",
+            "verifyMode": "none", "maxRetries": 1,
+        ])
+        let failed = try await collector.waitFor { $0["event"] as? String == "jobCompleted" }
+        XCTAssertEqual(failed["state"] as? String, "failed")
+        let bad = try XCTUnwrap(try logFiles(failed).first { $0["state"] as? String == "failed" })
+        XCTAssertEqual(bad["failureKind"] as? String, "destination")
+        XCTAssertTrue((bad["error"] as? String ?? "").contains("size mismatch (expected 200002 bytes, found 100 bytes)"))
+        let copy = fixture.destination("nas") + "/A001_C001.RDC/A001_C001_002.R3D"
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copy))
+
+        let before = collector.events("fileFinished").count
+        _ = try await server.request(collector, id: "2", cmd: "retry", params: ["jobId": started.result["jobId"] ?? ""])
+        try await collector.waitFor { $0["event"] as? String == "jobCompleted" && $0["state"] as? String == "completed" }
+        XCTAssertEqual(collector.events("fileFinished").dropFirst(before).compactMap { $0["path"] as? String },
+                       ["A001_C001.RDC/A001_C001_002.R3D"])
+        XCTAssertTrue(FileManager.default.contentsEqual(
+            atPath: fixture.card.path + "/A001_C001.RDC/A001_C001_002.R3D", andPath: copy))
+    }
+
     // MARK: - Durable queue
 
     func testScheduledJobSurvivesRestart() async throws {

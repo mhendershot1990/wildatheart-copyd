@@ -200,6 +200,9 @@ enum JobReportPDF {
         for (index, dest) in summary.destinations.enumerated() {
             page.keyValue("Dest \(index + 1)", dest.rootPath)
             var status = "\(dest.status) — \(dest.verifiedFiles) verified (\(ReportFormatting.bytes(dest.verifiedBytes)))"
+            if dest.unverifiedFiles > 0 {
+                status += ", \(dest.unverifiedFiles) copied, not verified (\(ReportFormatting.bytes(dest.unverifiedBytes)))"
+            }
             if dest.failedFiles > 0 { status += ", \(dest.failedFiles) failed" }
             page.keyValue("", status)
             for generation in dest.mhlGenerations { page.keyValue("", "ASC-MHL: \(generation)") }

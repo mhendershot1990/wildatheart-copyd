@@ -71,12 +71,6 @@ public struct CopyEngineConfig: Sendable {
     /// it further).
     public var maxConcurrentFiles: Int
 
-    /// V2-M5: how many jobs `CopyEngine`'s driver may run at once, provided
-    /// their volume sets (source + every destination) are pairwise disjoint
-    /// with every other currently-running job's. Default `3`. `1` exactly
-    /// reproduces v1/M4's strictly-serial queue.
-    public var maxConcurrentJobs: Int
-
     /// V2-M8: which flush policy `CopyPipeline`/`CopyEngine` uses for
     /// destination writes. Default `.perJob` — see `SyncPolicy` for the
     /// full tradeoff.
@@ -88,16 +82,6 @@ public struct CopyEngineConfig: Sendable {
     /// to assert exactly which calls (and how many) each `SyncPolicy` case
     /// produces, without needing to observe real flush timing.
     public var syncOperations: @Sendable (Int32, SyncCall) -> Void
-
-    /// V2-M8: when `true`, `CopyEngine`'s parallel-job scheduler ignores a
-    /// candidate job's SOURCE volume when checking disjointness against
-    /// already-running jobs — only destinations still have to be disjoint.
-    /// Lets two jobs reading the same card (or the same source volume more
-    /// generally) run at once, provided their destinations don't overlap.
-    /// Default `false` (a shared source still forces serialization, as in
-    /// every prior milestone) — this is an explicit opt-in for users who
-    /// know their source media can sustain multiple concurrent readers.
-    public var allowSharedSourceParallelJobs: Bool
 
     /// Test hook: called with each destination's final file URL after it has been
     /// renamed into place but before it is re-read for verification. Tests use this
@@ -113,18 +97,6 @@ public struct CopyEngineConfig: Sendable {
     /// actually breaking a directory's permissions. `nil` (the default)
     /// never forces a failure.
     public var destinationWriteFailureHook: (@Sendable (URL) -> Bool)?
-
-    /// V2-M5 test hook: maps a root path (a job's source, or one of its
-    /// destinations) to a synthetic volume-identity string, overriding
-    /// `CopyEngine`'s real `URLResourceValues`-based volume lookup used to
-    /// decide whether two jobs' volume sets are disjoint. Real temp
-    /// directories in test fixtures all resolve to the same boot-volume
-    /// UUID regardless of path, which would make every job's volume set
-    /// identical and defeat any parallelism test; this hook lets a test
-    /// assign distinct (or, to prove serialization, identical) synthetic
-    /// volume ids per root path instead. `nil` (the default) always uses the
-    /// real lookup.
-    public var volumeIdentityOverride: (@Sendable (String) -> String)?
 
     /// Consulted between chunks (in both the copy loop and the verify loop) so
     /// `CopyEngine.pause`/`cancel` can interrupt an in-progress file cooperatively.
@@ -174,7 +146,6 @@ public struct CopyEngineConfig: Sendable {
     public init(
         chunkSize: Int = 8 * 1024 * 1024,
         maxConcurrentFiles: Int = 4,
-        maxConcurrentJobs: Int = 3,
         syncPolicy: SyncPolicy = .perJob,
         syncOperations: @escaping @Sendable (Int32, SyncCall) -> Void = { fd, call in
             switch call {
@@ -182,10 +153,8 @@ public struct CopyEngineConfig: Sendable {
             case .fullSync: _ = fcntl(fd, F_FULLFSYNC)
             }
         },
-        allowSharedSourceParallelJobs: Bool = false,
         preVerifyHook: (@Sendable (URL) -> Void)? = nil,
         destinationWriteFailureHook: (@Sendable (URL) -> Bool)? = nil,
-        volumeIdentityOverride: (@Sendable (String) -> String)? = nil,
         shouldStop: @escaping @Sendable () -> Bool = { false },
         onChunk: (@Sendable () -> Void)? = nil,
         preSourceReReadHook: (@Sendable (URL) -> Void)? = nil,
@@ -196,13 +165,10 @@ public struct CopyEngineConfig: Sendable {
     ) {
         self.chunkSize = chunkSize
         self.maxConcurrentFiles = maxConcurrentFiles
-        self.maxConcurrentJobs = maxConcurrentJobs
         self.syncPolicy = syncPolicy
         self.syncOperations = syncOperations
-        self.allowSharedSourceParallelJobs = allowSharedSourceParallelJobs
         self.preVerifyHook = preVerifyHook
         self.destinationWriteFailureHook = destinationWriteFailureHook
-        self.volumeIdentityOverride = volumeIdentityOverride
         self.shouldStop = shouldStop
         self.onChunk = onChunk
         self.preSourceReReadHook = preSourceReReadHook

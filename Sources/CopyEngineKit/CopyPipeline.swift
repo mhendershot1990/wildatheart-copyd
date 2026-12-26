@@ -16,10 +16,13 @@ struct DestinationCopyResult: Sendable {
     let destinationId: String
     let rootPath: String
     let absolutePath: String
-    let verified: Bool
+    /// `.verified`, `.written` (`VerifyMode.none`: not read back) or `.failed`.
+    let state: TaskDestinationState
+    var verified: Bool { state == .verified }
+    var succeeded: Bool { state != .failed }
     /// Every algorithm `copyAndVerify` was asked for, as re-read from this
     /// destination file during its verify pass. Empty for a destination that
-    /// never got that far (an open/write/rename failure — V2-M5).
+    /// was never read back (an open/write/rename failure, or `VerifyMode.none`).
     let hashes: [HashAlgorithm: String]
     let errorMessage: String?
     /// Set when this destination failed for a classifiable reason — today
@@ -228,7 +231,7 @@ enum CopyPipeline {
                 earlyFailures.append(
                     DestinationCopyResult(
                         destinationId: target.destinationId, rootPath: target.rootPath, absolutePath: finalURL.path,
-                        verified: false, hashes: [:], errorMessage: error.description, failureKind: error.failureKind
+                        state: .failed, hashes: [:], errorMessage: error.description, failureKind: error.failureKind
                     )
                 )
                 continue
@@ -248,7 +251,7 @@ enum CopyPipeline {
                 earlyFailures.append(
                     DestinationCopyResult(
                         destinationId: target.destinationId, rootPath: target.rootPath, absolutePath: finalURL.path,
-                        verified: false, hashes: [:], errorMessage: "forced test failure opening destination"
+                        state: .failed, hashes: [:], errorMessage: "forced test failure opening destination"
                     )
                 )
                 continue
@@ -268,7 +271,7 @@ enum CopyPipeline {
                 earlyFailures.append(
                     DestinationCopyResult(
                         destinationId: target.destinationId, rootPath: target.rootPath, absolutePath: finalURL.path,
-                        verified: false, hashes: [:], errorMessage: "could not open destination: \(error)"
+                        state: .failed, hashes: [:], errorMessage: "could not open destination: \(error)"
                     )
                 )
             }
@@ -406,7 +409,7 @@ enum CopyPipeline {
                         earlyFailures.append(
                             DestinationCopyResult(
                                 destinationId: o.target.destinationId, rootPath: o.target.rootPath,
-                                absolutePath: o.finalURL.path, verified: false, hashes: [:],
+                                absolutePath: o.finalURL.path, state: .failed, hashes: [:],
                                 errorMessage: "write error: \(error)"
                             )
                         )
@@ -433,7 +436,7 @@ enum CopyPipeline {
                             earlyFailures.append(
                                 DestinationCopyResult(
                                     destinationId: o.target.destinationId, rootPath: o.target.rootPath,
-                                    absolutePath: o.finalURL.path, verified: false, hashes: [:],
+                                    absolutePath: o.finalURL.path, state: .failed, hashes: [:],
                                     errorMessage: "write error: \(error)"
                                 )
                             )
@@ -537,7 +540,7 @@ enum CopyPipeline {
         // permission to replace it the destination fails (`RENAME_EXCL`, so a
         // file that appeared since the early check is caught too); with it,
         // the existing file is renamed aside to a hidden backup that is only
-        // deleted once the new copy verifies (`commit`) and is restored on
+        // deleted once the new copy passes its check (`commit`) and is restored on
         // every other path (`rollBack`).
         var renamed: [OpenDestination] = []
         var backups: [String: URL] = [:]  // finalURL.path -> backup of the file it replaced
@@ -553,7 +556,7 @@ enum CopyPipeline {
                 earlyFailures.append(
                     DestinationCopyResult(
                         destinationId: o.target.destinationId, rootPath: o.target.rootPath,
-                        absolutePath: o.finalURL.path, verified: false, hashes: [:],
+                        absolutePath: o.finalURL.path, state: .failed, hashes: [:],
                         errorMessage: targetError?.failureKind != nil ? "\(error)" : "rename failed: \(error)",
                         failureKind: targetError?.failureKind
                     )
@@ -561,7 +564,7 @@ enum CopyPipeline {
             }
         }
 
-        /// The new copy at `o` is verified: drop the backup of what it replaced.
+        /// The new copy at `o` is good: drop the backup of what it replaced.
         func commit(_ o: OpenDestination) {
             if let backup = backups[o.finalURL.path] { try? fm.removeItem(at: backup) }
         }
@@ -614,7 +617,23 @@ enum CopyPipeline {
             // least one destination to verify — a zero-destination task
             // (`.index`/`.verify`/`.mhlVerify` modes) never even consulted
             // `shouldStop()` here, and still doesn't.
-            if config.shouldStop() {
+            if verifyMode == .none {
+                // The copies are complete and nothing is read back, so there
+                // is nothing left to stop.
+                for o in renamed {
+                    let size = (try? fm.attributesOfItem(atPath: o.finalURL.path)[.size] as? NSNumber)?.int64Value
+                    let sizeMatches = size == sourceIdentity.size
+                    let found = size.map { "\($0) bytes" } ?? "no file"
+                    results.append(
+                        DestinationCopyResult(
+                            destinationId: o.target.destinationId, rootPath: o.target.rootPath,
+                            absolutePath: o.finalURL.path, state: sizeMatches ? .written : .failed, hashes: [:],
+                            errorMessage: sizeMatches
+                                ? nil : "size mismatch (expected \(sourceIdentity.size) bytes, found \(found))"
+                        )
+                    )
+                }
+            } else if config.shouldStop() {
                 stoppedDuringVerify = true
             } else {
                 typealias VerifyOutcome = (verified: Bool, hashes: [HashAlgorithm: String], errorMessage: String?, stopped: Bool)
@@ -653,7 +672,7 @@ enum CopyPipeline {
                                 destinationId: o.target.destinationId,
                                 rootPath: o.target.rootPath,
                                 absolutePath: o.finalURL.path,
-                                verified: outcome.verified,
+                                state: outcome.verified ? .verified : .failed,
                                 hashes: outcome.hashes,
                                 errorMessage: outcome.errorMessage
                             )
@@ -732,14 +751,14 @@ enum CopyPipeline {
             }
         }
 
-        // Settle every renamed destination. A verified copy stays and the file
-        // it replaced (if any) is deleted. A copy that failed verification is
+        // Settle every renamed destination. A good copy stays and the file
+        // it replaced (if any) is deleted. A copy that failed its check is
         // not a copy: it's removed and any original put back — which also lets
         // a retry start clean. A paranoid mismatch means the source itself is
         // suspect, so every new copy is rolled back the same way.
-        let verifiedPaths = Set(results.filter(\.verified).map(\.absolutePath))
+        let goodPaths = Set(results.filter(\.succeeded).map(\.absolutePath))
         for o in renamed {
-            if paranoidMismatch == nil, verifiedPaths.contains(o.finalURL.path) {
+            if paranoidMismatch == nil, goodPaths.contains(o.finalURL.path) {
                 commit(o)
             } else {
                 rollBack(o)
@@ -749,7 +768,7 @@ enum CopyPipeline {
             results = results.map { r in
                 guard r.verified else { return r }
                 return DestinationCopyResult(
-                    destinationId: r.destinationId, rootPath: r.rootPath, absolutePath: r.absolutePath, verified: false,
+                    destinationId: r.destinationId, rootPath: r.rootPath, absolutePath: r.absolutePath, state: .failed,
                     hashes: r.hashes, errorMessage: "copy rolled back: \(paranoidMismatch)"
                 )
             }

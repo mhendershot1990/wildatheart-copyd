@@ -9,14 +9,14 @@ import Darwin
 /// By default nothing: that destination fails for the file with
 /// `"target exists: <path>"` (`FileFailureKind.targetExists`) and the existing
 /// file is never touched. With `overwrite` (an explicit job option), or for a
-/// path this task itself already placed and verified in an earlier attempt of
+/// path this task itself already finished in an earlier attempt of
 /// the same job (`ownedPaths` — a retry), the existing file is replaced
 /// safely: it is renamed aside to a hidden backup (`backupURL`) before the new
-/// copy takes its name, and only deleted once the new copy has verified. Any
-/// other outcome (verify failure, stop, paranoid mismatch, crash) puts it back.
+/// copy takes its name, and only deleted once the new copy has passed the job's
+/// check (`VerifyMode`). Any other outcome (verify failure, stop, paranoid mismatch, crash) puts it back.
 struct ExistingTargetPolicy: Sendable {
     var overwrite: Bool = false
-    /// Standardized final paths this task already placed and verified earlier
+    /// Standardized final paths this task already finished earlier
     /// in the same job (its `fileInstance` rows).
     var ownedPaths: Set<String> = []
     /// Suffix of this task's backup names. The engine derives it from the task

@@ -194,7 +194,7 @@ public struct ClipRecord: Codable, Sendable, FetchableRecord, PersistableRecord 
 
 // MARK: - fileInstance
 
-/// A verified (or in-progress) copy of a file at one destination.
+/// A copy of a file at one destination.
 public struct FileInstanceRecord: Codable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "fileInstance"
 
@@ -202,7 +202,8 @@ public struct FileInstanceRecord: Codable, Sendable, FetchableRecord, Persistabl
     public var fileId: String
     public var rootPath: String
     public var absolutePath: String
-    public var xxh64: String
+    /// Read back from the copy; `nil` if it never was (`.written`).
+    public var xxh64: String?
     public var verifiedAt: Date?
     public var status: FileInstanceStatus
     /// V2-M3 (`v4` migration): JSON dictionary of every non-`xxh64` algorithm
@@ -215,7 +216,7 @@ public struct FileInstanceRecord: Codable, Sendable, FetchableRecord, Persistabl
         fileId: String,
         rootPath: String,
         absolutePath: String,
-        xxh64: String,
+        xxh64: String?,
         verifiedAt: Date? = nil,
         status: FileInstanceStatus,
         extraHashes: String? = nil
@@ -281,7 +282,7 @@ public struct CopyJobRecord: Codable, Sendable, FetchableRecord, PersistableReco
     /// computes, e.g. `"xxh64,md5,c4"`. `CopyEngineKit` owns parsing/joining;
     /// `LibraryKit` just stores the string. Always includes `xxh64`.
     public var hashAlgos: String
-    /// V2-M3 (`v4` migration): `.standard` or `.paranoid`.
+    /// V2-M3 (`v4` migration): see `VerifyMode`.
     public var verifyMode: VerifyMode
     /// V2-M5 (`v5` migration): how many total attempts (the first pass plus
     /// automatic retries) a task within this job may take before it's left

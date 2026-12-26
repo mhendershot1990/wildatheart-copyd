@@ -55,10 +55,12 @@ final class ResumeTests: XCTestCase {
         return (CopyEngine(bundle: bundle, config: config), bundle)
     }
 
-    private func createJob(_ engine: CopyEngine, maxRetries: Int = 1, hashAlgos: [HashAlgorithm] = [.xxh64]) throws -> String {
+    private func createJob(_ engine: CopyEngine, maxRetries: Int = 1, hashAlgos: [HashAlgorithm] = [.xxh64],
+                           verifyMode: VerifyMode = .standard) throws -> String {
         try engine.createJob(
             source: card, destinations: [destA, destB], label: "A001",
-            targetFolderId: LibraryBundle.rootFolderID, mode: .offload, hashAlgos: hashAlgos, maxRetries: maxRetries
+            targetFolderId: LibraryBundle.rootFolderID, mode: .offload, hashAlgos: hashAlgos, verifyMode: verifyMode,
+            maxRetries: maxRetries
         )
     }
 
@@ -109,6 +111,35 @@ final class ResumeTests: XCTestCase {
             XCTAssertNil(partialSize(dest, "BIG.MOV"))
         }
         XCTAssertTrue(try checkpoints(bundle).isEmpty, "checkpoint removed once the file is done")
+    }
+
+    /// Without verification: a pause mid-file leaves that file unfinished, and
+    /// the resume finishes it without copying the finished one again.
+    func testUnverifiedJobResumesOnlyTheUnfinishedFile() async throws {
+        try writeFile("1.MOV", size: fileSize)
+        try writeFile("2.MOV", size: fileSize)
+        let gate = Gate(triggerAt: 16 + 7)  // nothing is read back, so this is mid second file
+        let events = EventLog()
+        let (engine, bundle) = try makeEngine(onChunk: { gate.onChunk() }, events: events)
+        let jobId = try createJob(engine, verifyMode: .none)
+        try await pauseMidFile(engine, jobId: jobId, gate: gate)
+
+        let done = try XCTUnwrap(events.files.first)
+        XCTAssertEqual(events.files.count, 1)
+        let unfinished = done.relativePath == "1.MOV" ? "2.MOV" : "1.MOV"
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destA.appendingPathComponent(unfinished).path))
+
+        try await engine.resume(jobId: jobId)
+        let state = try await engine.awaitJob(jobId: jobId)
+        XCTAssertEqual(state, .completed)
+        XCTAssertEqual(events.files.map(\.relativePath), [done.relativePath, unfinished])
+        XCTAssertEqual(events.files.last?.resumedFromOffset, Int64(6 * chunk))
+        for name in ["1.MOV", "2.MOV"] {
+            XCTAssertTrue(FileManager.default.contentsEqual(
+                atPath: card.appendingPathComponent(name).path, andPath: destB.appendingPathComponent(name).path))
+        }
+        let states = try await bundle.dbPool.read { db in try CopyTaskDestinationRecord.fetchAll(db).map(\.state) }
+        XCTAssertEqual(states, [.written, .written, .written, .written])
     }
 
     func testCorruptedPartialIsDetectedAndTheFileRestarts() async throws {
