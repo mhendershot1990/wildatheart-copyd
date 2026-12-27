@@ -83,8 +83,8 @@ public enum TransferLogWriter {
     private static func writeFileLines(jobId: String, db: Database, into buffer: inout BufferedLines) throws -> JSONObject {
         let cursor = try Row.fetchCursor(db, sql: """
             SELECT t.id AS taskId, t.relativePath, t.sizeBytes, t.state, t.attempt,
-                   t.sourceXXH64, t.extraHashes, t.errorMessage, t.failureKind, t.targetBase, t.pathInTarget,
-                   \(CopyTaskRecord.targetPathSQL) AS target,
+                   t.sourceXXH64, t.extraHashes, t.errorMessage, t.failureKind,
+                   \(CopyTaskDestinationRecord.targetPathSQL) AS target,
                    d.destinationId, d.state AS destState, d.destXXH64
             FROM copyTask t
             LEFT JOIN copyTaskDestination d ON d.taskId = t.id
@@ -133,11 +133,10 @@ public enum TransferLogWriter {
                 ]
                 if let error: String = row["errorMessage"] { line["error"] = error }
                 if let kind: String = row["failureKind"] { line["failureKind"] = kind }
-                if row["targetBase"] != nil || row["pathInTarget"] != nil { line["target"] = row["target"] as String }
                 current = (taskId, line, [:])
             }
             if let destinationId: String = row["destinationId"] {
-                var dest: JSONObject = ["state": row["destState"] as String]
+                var dest: JSONObject = ["state": row["destState"] as String, "target": row["target"] as String]
                 if let xxh: String = row["destXXH64"] { dest["xxh64"] = xxh }
                 current?.dests[destinationId] = dest
             }

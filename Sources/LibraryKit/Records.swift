@@ -420,9 +420,9 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
     /// wah-copyd (`v8` migration): `FileFailureKind.rawValue` when the task
     /// failed for a classifiable reason (`source_changed`, …); `nil` otherwise.
     public var failureKind: String?
-    /// wah-copyd (`v9` migration, copy plans): folder under each destination
-    /// root this file is written into. `nil` = the destination root itself
-    /// (no plan).
+    /// wah-copyd (`v9` migration, copy plans): the target folder at the file's
+    /// first destination (`copyTaskDestination` has every one). Job reports
+    /// list and page by it. `nil` = the destination root itself.
     public var targetBase: String?
     /// wah-copyd (`v13` migration): the path under `targetBase` when the plan
     /// drops some of the source's folders. `nil` = `relativePath`.
@@ -430,14 +430,8 @@ public struct CopyTaskRecord: Codable, Sendable, FetchableRecord, PersistableRec
 
     /// `pathInTarget`, or `relativePath` if it is kept, of a `copyTask t`.
     public static let pathInTargetSQL = "COALESCE(t.pathInTarget, t.relativePath)"
-    /// `destinationRelativePath` of a `copyTask t`.
+    /// Path of a `copyTask t` under its first destination's root.
     public static let targetPathSQL = "COALESCE(t.targetBase || '/', '') || \(pathInTargetSQL)"
-
-    /// Path under each destination root.
-    public var destinationRelativePath: String {
-        let path = pathInTarget ?? relativePath
-        return targetBase.map { $0 + "/" + path } ?? path
-    }
 
     public init(
         id: String,
@@ -565,11 +559,33 @@ public struct CopyTaskDestinationRecord: Codable, Sendable, FetchableRecord, Per
     public var destinationId: String
     public var state: TaskDestinationState
     public var destXXH64: String?
+    /// wah-copyd (`v15` migration): the folder under this destination's root
+    /// the file is written into. `nil` = the root itself.
+    public var targetBase: String?
+    /// wah-copyd (`v15` migration): the path under `targetBase` when the plan
+    /// drops some of the source's folders. `nil` = the task's `relativePath`.
+    public var pathInTarget: String?
 
-    public init(taskId: String, destinationId: String, state: TaskDestinationState, destXXH64: String? = nil) {
+    /// `pathInTarget`, or the kept path, of a `copyTaskDestination d` of a `copyTask t`.
+    public static let pathInTargetSQL = "COALESCE(d.pathInTarget, t.relativePath)"
+    /// Path of a `copyTaskDestination d` of a `copyTask t` under the destination's root.
+    public static let targetPathSQL = "COALESCE(d.targetBase || '/', '') || \(pathInTargetSQL)"
+
+    /// Path under this destination's root of a task's file.
+    public func target(for relativePath: String) -> String {
+        let path = pathInTarget ?? relativePath
+        return targetBase.map { $0 + "/" + path } ?? path
+    }
+
+    public init(
+        taskId: String, destinationId: String, state: TaskDestinationState, destXXH64: String? = nil,
+        targetBase: String? = nil, pathInTarget: String? = nil
+    ) {
         self.taskId = taskId
         self.destinationId = destinationId
         self.state = state
         self.destXXH64 = destXXH64
+        self.targetBase = targetBase
+        self.pathInTarget = pathInTarget
     }
 }

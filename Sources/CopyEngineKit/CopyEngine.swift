@@ -104,7 +104,8 @@ public actor CopyEngine {
     ///   `ClipDetector.defaultFrameExtensions`.
     /// - wah-copyd: with a `plan`, every file is still registered, but only
     ///   planned files become tasks (`.copy` in offload jobs, `.inPlace` in
-    ///   index jobs), each written under its decision's `targetFolder`.
+    ///   index jobs), each written to its decision's target at each
+    ///   destination that has one.
     ///   `filesTotal`/`bytesTotal` then count tasks; the asset counts all files.
     public nonisolated func createJob(
         source: URL,
@@ -189,7 +190,7 @@ public actor CopyEngine {
 
         let context = InsertContext(
             assetId: assetId, jobId: jobId, sourceRootPath: source.path,
-            destinationIds: destinationRows.map(\.id), mode: mode, plan: plan,
+            destinations: destinationRows, mode: mode, plan: plan,
             frameExtensions: frameExtensions ?? ClipDetector.defaultFrameExtensions
         )
         var pendingDirectories: [[ScannedFile]] = []
@@ -249,19 +250,21 @@ public actor CopyEngine {
         let assetId: String
         let jobId: String
         let sourceRootPath: String
-        let destinationIds: [String]
+        let destinations: [CopyDestinationRecord]
         let mode: JobMode
         let plan: CopyPlanSource?
         /// Extensions that may form image sequences (`ClipDetector.detect`).
         let frameExtensions: Set<String>
 
-        /// Where this file's task writes; `nil` = no task for this file.
-        func taskTarget(_ decision: PlanDecision?) -> PlanDecision? {
-            guard plan != nil else { return PlanDecision(action: .copy) }
+        /// Where this file's task writes, in destination order; `nil` = no
+        /// task for this file.
+        func taskTargets(_ decision: PlanDecision?) -> [(destinationId: String, target: PlanTarget)]? {
+            guard plan != nil else { return destinations.map { ($0.id, PlanTarget()) } }
             guard let decision else { return nil }  // not in the plan → registered only
             switch (decision.action, mode) {
-            case (.copy, .offload): return decision
-            case (.inPlace, .index): return PlanDecision(action: .inPlace)
+            case (.copy, .offload):
+                return destinations.compactMap { row in decision.targets[row.rootPath].map { (row.id, $0) } }
+            case (.inPlace, .index): return []
             default: return nil
             }
         }
@@ -326,7 +329,7 @@ public actor CopyEngine {
                 )
             ).insert(db)
 
-            guard let target = context.taskTarget(decisions[scannedFile.relativePath]) else { continue }
+            guard let targets = context.taskTargets(decisions[scannedFile.relativePath]) else { continue }
             let taskId = UUID().uuidString
             try CopyTaskRecord(
                 id: taskId,
@@ -336,11 +339,14 @@ public actor CopyEngine {
                 relativePath: scannedFile.relativePath,
                 sizeBytes: scannedFile.sizeBytes,
                 state: .pending,
-                targetBase: target.targetFolder,
-                pathInTarget: target.pathInTarget
+                targetBase: targets.first?.target.folder,
+                pathInTarget: targets.first?.target.pathInFolder
             ).insert(db)
-            for destinationId in context.destinationIds {
-                try CopyTaskDestinationRecord(taskId: taskId, destinationId: destinationId, state: .pending).insert(db)
+            for (destinationId, target) in targets {
+                try CopyTaskDestinationRecord(
+                    taskId: taskId, destinationId: destinationId, state: .pending,
+                    targetBase: target.folder, pathInTarget: target.pathInFolder
+                ).insert(db)
             }
             added.files += 1
             added.bytes += scannedFile.sizeBytes
@@ -857,7 +863,7 @@ public actor CopyEngine {
     /// (e.g. Milestone 8's volume-unmount handling) left mid-flight across app
     /// restarts, for the same reason. Resets their `copying`/`verifying` tasks — and
     /// those tasks' `copyTaskDestination` rows — to `pending`, deletes every stray
-    /// `*.copying` file under each of the job's destination roots, and sets each job
+    /// `*.copying` file in the folders the job was still writing to, and sets each job
     /// to `.paused`. Returns the affected job ids so the UI can offer to resume them.
     ///
     /// Deliberately synchronous (`throws`, not `async throws`) and not called
@@ -876,10 +882,6 @@ public actor CopyEngine {
 
         var recoveredIds: [String] = []
         for job in stuckJobs {
-            let destinations = try dbPool.read { db in
-                try CopyDestinationRecord.filter(Column("jobId") == job.id).fetchAll(db)
-            }
-
             try dbPool.write { db in
                 let stuckTasks = try CopyTaskRecord
                     .filter(Column("jobId") == job.id)
@@ -906,14 +908,13 @@ public actor CopyEngine {
             // wah-copyd (M3): partials with a resume checkpoint are kept; any
             // other `.copying` file is a fragment with nothing to resume from.
             let keep = (try? dbPool.read { db in
-                try Self.checkpointedPartialPaths(jobId: job.id, destinationRoots: destinations.map(\.rootPath), db: db)
+                try Self.checkpointedPartialPaths(jobId: job.id, db: db)
             }) ?? []
-            for destination in destinations {
-                Self.deleteStrayCopyingFiles(under: URL(fileURLWithPath: destination.rootPath), keeping: keep)
-            }
+            let folders = Self.unfinishedFolders(jobId: job.id, dbPool: dbPool)
+            Self.deleteStrayCopyingFiles(in: folders, keeping: keep)
             // A crash mid-replace leaves the original under a hidden backup
             // name and an unverified copy at its path: put the original back.
-            Self.restoreReplaceBackups(jobId: job.id, destinationRoots: destinations.map(\.rootPath), dbPool: dbPool)
+            Self.restoreReplaceBackups(jobId: job.id, folders: folders, dbPool: dbPool)
 
             recoveredIds.append(job.id)
         }
@@ -1275,6 +1276,9 @@ public actor CopyEngine {
             operatorName: operatorName
         )
 
+        let hasTasks = (try? await dbPool.read { db in
+            try CopyTaskRecord.filter(Column("jobId") == jobId).limit(1).fetchCount(db) > 0
+        }) ?? false
         var failureNotes: [String] = []
         for destination in destinations {
             // Simplest choice for M5: `hashDate` is the manifest-write time for
@@ -1293,25 +1297,24 @@ public actor CopyEngine {
             do {
                 let bases = try await dbPool.read { db in
                     try String?.fetchAll(db, sql: """
-                        SELECT DISTINCT t.targetBase FROM copyTaskDestination d
-                        JOIN copyTask t ON t.id = d.taskId
-                        WHERE d.destinationId = ? AND d.state = ?
-                        ORDER BY t.targetBase
+                        SELECT DISTINCT targetBase FROM copyTaskDestination
+                        WHERE destinationId = ? AND state = ?
+                        ORDER BY targetBase
                         """, arguments: [destination.id, TaskDestinationState.verified.rawValue])
                 }
-                // An empty generation only for a clean destination (e.g. a
-                // job with nothing to copy), never for a failed one.
-                if bases.isEmpty, destination.status != .completed { continue }
+                // An empty generation only for a job with nothing to copy, never
+                // for a failed destination or one the plan gave no files.
+                if bases.isEmpty, destination.status != .completed || hasTasks { continue }
                 for base in bases.isEmpty ? [nil] : bases {
                     let manifestRoot = base.map { URL(fileURLWithPath: destination.rootPath).appendingPathComponent($0) }
                         ?? URL(fileURLWithPath: destination.rootPath)
                     _ = try MHLWriter.writeGeneration(destinationRoot: manifestRoot, creatorInfo: creatorInfo) { emit in
                         try dbPool.read { db in
                             let cursor = try Row.fetchCursor(db, sql: """
-                                SELECT \(CopyTaskRecord.pathInTargetSQL) AS path, t.sizeBytes, t.sourceXXH64, t.extraHashes
+                                SELECT \(CopyTaskDestinationRecord.pathInTargetSQL) AS path, t.sizeBytes, t.sourceXXH64, t.extraHashes
                                 FROM copyTaskDestination d
                                 JOIN copyTask t ON t.id = d.taskId
-                                WHERE d.destinationId = ? AND d.state = ? AND t.targetBase IS ?
+                                WHERE d.destinationId = ? AND d.state = ? AND d.targetBase IS ?
                                 ORDER BY path
                                 """, arguments: [destination.id, TaskDestinationState.verified.rawValue, base])
                             while let row = try cursor.next() {
@@ -1433,25 +1436,31 @@ public actor CopyEngine {
         // Existing targets: copies this task already finished in an
         // earlier attempt of this job (its `fileInstance` rows) may be replaced
         // by a retry without `overwrite`; anything else needs the job option.
-        let (checkpoint, scannedModDate, ownedPaths) = (try? dbPool.read {
-            db -> (CopyTaskCheckpointRecord?, Date?, [String]) in
+        let (checkpoint, scannedModDate, ownedPaths, planned) = (try? dbPool.read {
+            db -> (CopyTaskCheckpointRecord?, Date?, [String], [String: String]) in
             let checkpoint = try CopyTaskCheckpointRecord.fetchOne(db, key: task.id)
             let file = try task.fileId.flatMap { try FileRecord.fetchOne(db, key: $0) }
             let owned = try task.fileId.map {
                 try String.fetchAll(db, sql: "SELECT absolutePath FROM fileInstance WHERE fileId = ?", arguments: [$0])
             } ?? []
-            return (checkpoint, file?.modDate, owned)
-        }) ?? (nil, nil, [])
+            let rows = try CopyTaskDestinationRecord.filter(Column("taskId") == task.id).fetchAll(db)
+            let planned = Dictionary(uniqueKeysWithValues: rows.map { ($0.destinationId, $0.target(for: task.relativePath)) })
+            return (checkpoint, file?.modDate, owned, planned)
+        }) ?? (nil, nil, [], [:])
         let existingTargets = ExistingTargetPolicy(
             overwrite: overwrite,
             ownedPaths: Set(ownedPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }),
             backupTag: ExistingTargets.tag(for: task.id)
         )
 
-        let targets = destinations.map { CopyDestinationTarget(destinationId: $0.id, rootPath: $0.rootPath) }
+        // Only the destinations the plan gave this file.
+        let targets = destinations.compactMap { destination in
+            planned[destination.id].map {
+                CopyDestinationTarget(destinationId: destination.id, rootPath: destination.rootPath, relativePath: $0)
+            }
+        }
         let outcome = CopyPipeline.copyAndVerify(
             sourcePath: task.sourcePath,
-            relativePath: task.destinationRelativePath,
             destinations: targets,
             hashAlgorithms: hashAlgorithms,
             verifyMode: verifyMode,
@@ -1683,7 +1692,6 @@ public actor CopyEngine {
 
         let outcome = CopyPipeline.copyAndVerify(
             sourcePath: task.sourcePath,
-            relativePath: task.relativePath,
             destinations: [],
             hashAlgorithms: hashAlgorithms,
             verifyMode: .standard,
@@ -1835,7 +1843,6 @@ public actor CopyEngine {
 
         let outcome = CopyPipeline.copyAndVerify(
             sourcePath: task.sourcePath,
-            relativePath: task.relativePath,
             destinations: [],
             hashAlgorithms: hashAlgorithms,
             verifyMode: .standard,

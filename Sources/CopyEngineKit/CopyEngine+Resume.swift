@@ -38,30 +38,48 @@ extension CopyEngine {
         }
     }
 
-    /// `<root>/<relativePath>.copying` for every checkpointed task of `jobId`
-    /// at every destination root — the partials crash recovery must keep.
-    static func checkpointedPartialPaths(jobId: String, destinationRoots: [String], db: Database) throws -> Set<String> {
-        let relativePaths = try String.fetchAll(db, sql: """
-            SELECT \(CopyTaskRecord.targetPathSQL) FROM copyTaskCheckpoint c
+    /// The `.copying` path of every checkpointed task of `jobId` at each of
+    /// its destinations — the partials crash recovery must keep.
+    static func checkpointedPartialPaths(jobId: String, db: Database) throws -> Set<String> {
+        let targets = try String.fetchAll(db, sql: """
+            SELECT cd.rootPath || '/' || \(CopyTaskDestinationRecord.targetPathSQL)
+            FROM copyTaskCheckpoint c
             JOIN copyTask t ON t.id = c.taskId
+            JOIN copyTaskDestination d ON d.taskId = t.id
+            JOIN copyDestination cd ON cd.id = d.destinationId
             WHERE t.jobId = ?
             """, arguments: [jobId])
-        var paths: Set<String> = []
-        for root in destinationRoots {
-            for relativePath in relativePaths {
-                paths.insert(URL(fileURLWithPath: root).appendingPathComponent(relativePath + ".copying").standardizedFileURL.path)
-            }
-        }
-        return paths
+        return Set(targets.map { URL(fileURLWithPath: $0 + ".copying").standardizedFileURL.path })
     }
 
-    /// Deletes every `*.copying` file under `root` except those in `keeping`
+    /// The folders `jobId`'s unfinished files go into. Only these can hold its
+    /// partials and backups; a destination root can be a whole NAS share, so
+    /// it is never searched from the top.
+    static func unfinishedFolders(jobId: String, dbPool: DatabasePool) -> Set<String> {
+        (try? dbPool.read { db in
+            var folders: Set<String> = []
+            let targets = try String.fetchCursor(db, sql: """
+                SELECT cd.rootPath || '/' || \(CopyTaskDestinationRecord.targetPathSQL)
+                FROM copyTask t
+                JOIN copyTaskDestination d ON d.taskId = t.id
+                JOIN copyDestination cd ON cd.id = d.destinationId
+                WHERE t.jobId = ? AND t.state != ?
+                """, arguments: [jobId, TaskState.done.rawValue])
+            while let target = try targets.next() { folders.insert((target as NSString).deletingLastPathComponent) }
+            return folders
+        }) ?? []
+    }
+
+    private static func contents(of folder: String) -> [URL] {
+        (try? FileManager.default.contentsOfDirectory(
+            at: URL(fileURLWithPath: folder), includingPropertiesForKeys: nil
+        )) ?? []
+    }
+
+    /// Deletes every `*.copying` file in `folders` except those in `keeping`
     /// (standardized absolute paths).
-    static func deleteStrayCopyingFiles(under root: URL, keeping: Set<String>) {
-        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
-            return
-        }
-        for case let url as URL in enumerator where url.pathExtension == "copying" {
+    static func deleteStrayCopyingFiles(in folders: Set<String>, keeping: Set<String>) {
+        for url in folders.flatMap(contents(of:)) where url.pathExtension == "copying" {
             if keeping.contains(url.standardizedFileURL.path) { continue }
             try? FileManager.default.removeItem(at: url)
         }
@@ -75,7 +93,7 @@ extension CopyEngine {
     /// copy verified — is left alone: the verified copy stays authoritative.
     /// (Each task's next attempt also restores its own backup first, so this
     /// mainly covers jobs that are never resumed.)
-    static func restoreReplaceBackups(jobId: String, destinationRoots: [String], dbPool: DatabasePool) {
+    static func restoreReplaceBackups(jobId: String, folders: Set<String>, dbPool: DatabasePool) {
         let tags = Set((try? dbPool.read { db in
             try String.fetchAll(
                 db, sql: "SELECT id FROM copyTask WHERE jobId = ? AND state != ?",
@@ -83,30 +101,22 @@ extension CopyEngine {
             )
         })?.map(ExistingTargets.tag(for:)) ?? [])
         guard !tags.isEmpty else { return }
-        for root in destinationRoots {
-            guard let enumerator = FileManager.default.enumerator(
-                at: URL(fileURLWithPath: root), includingPropertiesForKeys: nil
-            ) else { continue }
-            for case let url as URL in enumerator {
-                guard let backup = ExistingTargets.parseBackup(url), tags.contains(backup.tag) else { continue }
-                _ = ExistingTargets.restoreBackup(for: backup.finalURL, tag: backup.tag)
-            }
+        for url in folders.flatMap(contents(of:)) {
+            guard let backup = ExistingTargets.parseBackup(url), tags.contains(backup.tag) else { continue }
+            _ = ExistingTargets.restoreBackup(for: backup.finalURL, tag: backup.tag)
         }
     }
 
     /// Cancel: a cancelled job never resumes, so its kept partials and
     /// checkpoints are garbage.
     static func discardPartials(jobId: String, dbPool: DatabasePool) {
-        let roots = (try? dbPool.write { db -> [String] in
+        _ = try? dbPool.write { db in
             try db.execute(
                 sql: "DELETE FROM copyTaskCheckpoint WHERE taskId IN (SELECT id FROM copyTask WHERE jobId = ?)",
                 arguments: [jobId]
             )
-            return try CopyDestinationRecord.filter(Column("jobId") == jobId).fetchAll(db).map(\.rootPath)
-        }) ?? []
-        for root in roots {
-            deleteStrayCopyingFiles(under: URL(fileURLWithPath: root), keeping: [])
         }
+        deleteStrayCopyingFiles(in: unfinishedFolders(jobId: jobId, dbPool: dbPool), keeping: [])
     }
 }
 

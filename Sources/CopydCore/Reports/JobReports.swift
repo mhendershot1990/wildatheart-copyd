@@ -80,16 +80,16 @@ public enum JobReports {
         dbPool: DatabasePool, jobId: String, formats: [ReportFormat], jobReports: [ProducedReport],
         staging: URL, ref: JSONObject = [:]
     ) throws -> (reports: [ProducedReport], errors: [JSONObject]) {
-        let (targets, allBases) = try dbPool.read { db -> ([Row], [String?]) in
+        let (targets, allFolders) = try dbPool.read { db -> ([Row], [String?]) in
             (try Row.fetchAll(db, sql: """
-                SELECT DISTINCT d.destinationId, cd.rootPath, t.targetBase
+                SELECT DISTINCT d.destinationId, cd.rootPath, d.targetBase
                 FROM copyTaskDestination d
                 JOIN copyTask t ON t.id = d.taskId
                 JOIN copyDestination cd ON cd.id = d.destinationId
                 WHERE t.jobId = ? AND d.state = 'verified' AND cd.status = 'completed'
-                ORDER BY t.targetBase, cd.rowid
+                ORDER BY d.targetBase, cd.rowid
                 """, arguments: [jobId]),
-             try String?.fetchAll(db, sql: "SELECT DISTINCT targetBase FROM copyTask WHERE jobId = ?", arguments: [jobId]))
+             try JobReportSource.folders(jobId: jobId, db))
         }
         guard !targets.isEmpty else { return ([], []) }
 
@@ -108,7 +108,7 @@ public enum JobReports {
         defer { try? FileManager.default.removeItem(at: staging) }
         for (index, group) in byBase.enumerated() {
             let rendered: [ProducedReport]
-            if allBases.count == 1, Set(jobReports.map(\.format)) == Set(formats) {
+            if allFolders.count == 1, Set(jobReports.map(\.format)) == Set(formats) {
                 rendered = jobReports
             } else {
                 do {

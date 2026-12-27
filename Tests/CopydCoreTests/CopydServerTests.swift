@@ -178,7 +178,8 @@ final class CopydServerTests: XCTestCase {
             XCTAssertEqual(file["state"] as? String, "done")
             XCTAssertEqual(Set((file["source"] as? JSONObject ?? [:]).keys), ["xxh64", "md5"])
             let copy = try XCTUnwrap((file["destinations"] as? [String: JSONObject])?.values.first)
-            XCTAssertEqual(copy as? [String: String], ["state": "written"], "no hash: it was never read back")
+            XCTAssertEqual(copy["state"] as? String, "written")
+            XCTAssertNil(copy["xxh64"], "no hash: it was never read back")
         }
         for event in collector.events("fileFinished") {
             XCTAssertEqual(event["success"] as? Bool, true)
@@ -458,20 +459,24 @@ final class CopydPlanTests: XCTestCase {
         return url.path
     }
 
+    /// Where a transfer-log line's file went, for a job with one destination.
+    private func loggedTarget(_ line: JSONObject) -> String? {
+        ((line["destinations"] as? JSONObject)?.values.first as? JSONObject)?["target"] as? String
+    }
+
     func testPlannedOffloadReportsPlanAndTargetsInTransferLog() async throws {
         let collector = LineCollector()
         let server = try CopydServer.open(home: fixture.home, out: collector.writer, ffprobe: nil)
         try await server.startup(watchVolumes: false)
+        let nas = fixture.destination("nas")
+        let clip = (1...3).map { "A001_C001.RDC/A001_C001_00\($0).R3D" }
         let planPath = try writePlan([
             ["schema": "wah-plan/1"],  // non-entry lines are ignored
-            ["path": "A001_C001.RDC/A001_C001_001.R3D", "action": "copy", "targetFolder": "Footage/D01/A/A001"],
-            ["path": "A001_C001.RDC/A001_C001_002.R3D", "action": "copy",
-             "target": "Footage/D01/A/A001/A001_C001.RDC/A001_C001_002.R3D"],
-            ["path": "A001_C001.RDC/A001_C001_003.R3D", "action": "copy", "targetFolder": "Footage/D01/A/A001"],
+        ] + clip.map { ["path": $0, "action": "copy", "targets": [nas: "Footage/D01/A/A001/" + $0]] as JSONObject } + [
             ["path": "A001_C001.RDC/A001_C001.RMD", "action": "skip"],
         ])
         let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
-            "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001",
+            "source": fixture.card.path, "destinations": [nas], "label": "A001",
             "planPath": planPath,
         ])
         XCTAssertTrue(started.ok, "\(started)")
@@ -489,7 +494,7 @@ final class CopydPlanTests: XCTestCase {
 
         let lines = try String(contentsOfFile: try XCTUnwrap(completed["transferLogPath"] as? String), encoding: .utf8)
             .split(separator: "\n").map { try JSONLine.decode(String($0)) }
-        let targets = lines.compactMap { $0["target"] as? String }
+        let targets = lines.compactMap(loggedTarget)
         XCTAssertEqual(targets.count, 3)
         XCTAssertTrue(targets.allSatisfy { $0.hasPrefix("Footage/D01/A/A001/A001_C001.RDC/") })
 
@@ -527,7 +532,7 @@ final class CopydPlanTests: XCTestCase {
         let nas = fixture.destination("nas")
         let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
             "source": source.path, "destinations": [nas], "label": "OLD", "reports": ["csv"],
-            "planPath": try writePlan(targets.map { ["path": $0.key, "action": "copy", "target": $0.value] }),
+            "planPath": try writePlan(targets.map { ["path": $0.key, "action": "copy", "targets": [nas: $0.value]] }),
         ])
         XCTAssertTrue(started.ok, "\(started)")
         let completed = try await collector.waitFor { $0["event"] as? String == "jobCompleted" }
@@ -540,7 +545,7 @@ final class CopydPlanTests: XCTestCase {
         let log = try String(contentsOfFile: try XCTUnwrap(completed["transferLogPath"] as? String), encoding: .utf8)
             .split(separator: "\n").map { try JSONLine.decode(String($0)) }
         let logged = log.reduce(into: [String: String]()) { found, line in
-            if let path = line["path"] as? String { found[path] = line["target"] as? String }
+            if let path = line["path"] as? String { found[path] = loggedTarget(line) }
         }
         XCTAssertEqual(logged, targets)
 
@@ -565,7 +570,10 @@ final class CopydPlanTests: XCTestCase {
         let rerun = try await server.request(collector, id: "3", cmd: "rerun", params: ["jobId": jobId, "start": false])
         let rerunId = try XCTUnwrap(rerun.result["jobId"] as? String)
         let planned = try await server.bundle.dbPool.read { db in
-            try CopyTaskRecord.filter(Column("jobId") == rerunId).fetchAll(db).map(\.destinationRelativePath)
+            try String.fetchAll(db, sql: """
+                SELECT \(CopyTaskDestinationRecord.targetPathSQL) FROM copyTask t
+                JOIN copyTaskDestination d ON d.taskId = t.id WHERE t.jobId = ?
+                """, arguments: [rerunId])
         }
         XCTAssertEqual(Set(planned), Set(targets.values))
     }
@@ -575,27 +583,30 @@ final class CopydPlanTests: XCTestCase {
         let collector = LineCollector()
         let server = try CopydServer.open(home: fixture.home, out: collector.writer, ffprobe: nil)
         try await server.startup(watchVolumes: false)
+        let nas = fixture.destination("nas")
         let response = try await server.request(collector, id: "1", cmd: "startJob", params: [
-            "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001", "overwrite": true,
+            "source": fixture.card.path, "destinations": [nas], "label": "A001", "overwrite": true,
             "planPath": try writePlan([
-                ["path": "v1/Logo.png", "action": "copy", "target": "GFX/Logo.png"],
-                ["path": "v2/logo.png", "action": "copy", "target": "GFX/logo.png"],
+                ["path": "v1/Logo.png", "action": "copy", "targets": [nas: "GFX/Logo.png"]],
+                ["path": "v2/logo.png", "action": "copy", "targets": [nas: "GFX/logo.png"]],
             ]),
         ])
         let error = try XCTUnwrap(response["error"] as? JSONObject)
         XCTAssertEqual(error["code"] as? String, "bad_request")
-        XCTAssertTrue((error["message"] as? String ?? "").contains("two files would be copied to 'GFX/logo.png'"), "\(error)")
+        XCTAssertTrue((error["message"] as? String ?? "").contains("two files would be copied to '\(nas)/GFX/logo.png'"), "\(error)")
     }
 
     func testMalformedPlanIsRejected() async throws {
         let collector = LineCollector()
         let server = try CopydServer.open(home: fixture.home, out: collector.writer, ffprobe: nil)
         try await server.startup(watchVolumes: false)
+        let nas = fixture.destination("nas")
         for (line, expected) in [
             (["path": "x.R3D", "action": "teleport"] as JSONObject, "unknown action"),
-            (["path": "x.R3D", "action": "copy", "targetFolder": "../escape"], "invalid target folder"),
-            (["path": "x.R3D", "action": "copy", "target": "Footage/other.R3D"], "must keep the file's name"),
-            (["path": "x.R3D", "action": "copy", "target": "../x.R3D"], "invalid target folder"),
+            (["path": "x.R3D", "action": "copy"], "needs targets"),
+            (["path": "x.R3D", "action": "copy", "targets": ["/elsewhere": "x.R3D"]], "not one of the destinations"),
+            (["path": "x.R3D", "action": "copy", "targets": [nas: "Footage/other.R3D"]], "must keep the file's name"),
+            (["path": "x.R3D", "action": "copy", "targets": [nas: "../x.R3D"]], "invalid target"),
         ] {
             let response = try await server.request(collector, id: UUID().uuidString, cmd: "startJob", params: [
                 "source": fixture.card.path, "destinations": [fixture.destination("nas")], "label": "A001",

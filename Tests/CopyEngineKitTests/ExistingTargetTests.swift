@@ -54,8 +54,8 @@ final class ExistingTargetTests: XCTestCase {
         resume: ResumePoint? = nil, onCheckpoint: ((ResumePoint) -> Void)? = nil
     ) -> FileCopyOutcome {
         CopyPipeline.copyAndVerify(
-            sourcePath: source.path, relativePath: source.lastPathComponent,
-            destinations: [CopyDestinationTarget(destinationId: "d", rootPath: dest.path)],
+            sourcePath: source.path,
+            destinations: [CopyDestinationTarget(destinationId: "d", rootPath: dest.path, relativePath: source.lastPathComponent)],
             hashAlgorithms: [.xxh64], verifyMode: verifyMode, config: config,
             resume: resume, existingTargets: ExistingTargetPolicy(overwrite: overwrite, backupTag: "testtag1"),
             onCheckpoint: onCheckpoint, onProgress: { _ in }

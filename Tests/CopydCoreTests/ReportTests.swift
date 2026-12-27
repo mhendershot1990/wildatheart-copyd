@@ -133,14 +133,14 @@ final class ReportTests: XCTestCase {
         let collector = LineCollector()
         let server = try await openServer(collector)
         let planURL = fixture.root.appendingPathComponent("plan.ndjson")
+        let nas = fixture.destination("nas")
         let plan: [JSONObject] = [
-            ["path": "A001_C001.RDC/A001_C001_001.R3D", "action": "copy", "targetFolder": "Footage/A001"],
-            ["path": "A001_C001.RDC/A001_C001_002.R3D", "action": "copy", "targetFolder": "Footage/A001"],
-            ["path": "A001_C001.RDC/A001_C001_003.R3D", "action": "copy", "targetFolder": "Footage/A001"],
-            ["path": "A001_C001.RDC/A001_C001.RMD", "action": "copy", "targetFolder": "Sidecars/A001"],
+            ["path": "A001_C001.RDC/A001_C001_001.R3D", "action": "copy", "targets": [nas: "Footage/A001/A001_C001.RDC/A001_C001_001.R3D"]],
+            ["path": "A001_C001.RDC/A001_C001_002.R3D", "action": "copy", "targets": [nas: "Footage/A001/A001_C001.RDC/A001_C001_002.R3D"]],
+            ["path": "A001_C001.RDC/A001_C001_003.R3D", "action": "copy", "targets": [nas: "Footage/A001/A001_C001.RDC/A001_C001_003.R3D"]],
+            ["path": "A001_C001.RDC/A001_C001.RMD", "action": "copy", "targets": [nas: "Sidecars/A001/A001_C001.RDC/A001_C001.RMD"]],
         ]
         try Data((plan.map { JSONLine.encode($0) }.joined(separator: "\n") + "\n").utf8).write(to: planURL)
-        let nas = fixture.destination("nas")
         let started = try await server.request(collector, id: "1", cmd: "startJob", params: [
             "source": fixture.card.path, "destinations": [nas], "label": "A001", "planPath": planURL.path,
             "reports": ["csv"],

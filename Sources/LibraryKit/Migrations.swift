@@ -27,7 +27,7 @@ import GRDB
 enum Migrations {
     /// The schema compatibility level this binary understands. Raise it (and
     /// call `requireReaderLevel` in the migration) only for a breaking change.
-    static let readerLevel = 3
+    static let readerLevel = 4
 
     /// Marks the store as unusable by binaries whose `readerLevel` is below
     /// `level`. Call from inside a breaking migration; never lowers the level.
@@ -556,6 +556,23 @@ enum Migrations {
             try db.rename(table: "fileInstance_new", to: FileInstanceRecord.databaseTableName)
             try db.create(index: "idx_instance_file", on: FileInstanceRecord.databaseTableName, columns: ["fileId"])
             try requireReaderLevel(3, by: "v14", db)
+        }
+
+        // wah-copyd: `copyTaskDestination.targetBase`/`pathInTarget` — each
+        // destination can have its own path for a file, or not get it at all.
+        // Breaking: an older helper would copy a queued job's files to the
+        // first destination's path everywhere.
+        migrator.registerMigration("v15") { db in
+            try db.alter(table: CopyTaskDestinationRecord.databaseTableName) { t in
+                t.add(column: "targetBase", .text)
+                t.add(column: "pathInTarget", .text)
+            }
+            try db.execute(sql: """
+                UPDATE copyTaskDestination SET (targetBase, pathInTarget) =
+                    (SELECT t.targetBase, t.pathInTarget FROM copyTask t WHERE t.id = taskId)
+                WHERE taskId IN (SELECT id FROM copyTask WHERE targetBase IS NOT NULL OR pathInTarget IS NOT NULL)
+                """)
+            try requireReaderLevel(4, by: "v15", db)
         }
 
         return migrator

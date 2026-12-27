@@ -91,12 +91,13 @@ public struct MetadataProbe: Sendable {
     private func collectItems(jobId: String) throws -> [Item] {
         try dbPool.read { db in
             let rows = try Row.fetchCursor(db, sql: """
-                SELECT t.relativePath, \(CopyTaskRecord.targetPathSQL) AS target, t.sourcePath, f.mediaKind, f.clipId,
+                SELECT t.relativePath, t.sourcePath, f.mediaKind, f.clipId,
                        c.name AS clipName, c.clipType, c.frameCount, c.firstFrame, c.lastFrame,
-                       (SELECT d.rootPath FROM copyTaskDestination ctd
-                          JOIN copyDestination d ON d.id = ctd.destinationId
-                         WHERE ctd.taskId = t.id AND ctd.state IN ('verified', 'written')
-                         ORDER BY d.rowid LIMIT 1) AS copyRoot
+                       (SELECT cd.rootPath || '/' || \(CopyTaskDestinationRecord.targetPathSQL)
+                          FROM copyTaskDestination d
+                          JOIN copyDestination cd ON cd.id = d.destinationId
+                         WHERE d.taskId = t.id AND d.state IN ('verified', 'written')
+                         ORDER BY cd.rowid LIMIT 1) AS copyPath
                 FROM copyTask t
                 LEFT JOIN file f ON f.id = t.fileId
                 LEFT JOIN clip c ON c.id = f.clipId
@@ -110,9 +111,7 @@ public struct MetadataProbe: Sendable {
                 guard let kindRaw: String = row["mediaKind"], let kind = MediaKind(rawValue: kindRaw),
                       [.video, .audio, .image].contains(kind) else { continue }
                 let relativePath: String = row["relativePath"]
-                let root: String? = row["copyRoot"]
-                let url = root.map { URL(fileURLWithPath: $0).appendingPathComponent(row["target"] as String) }
-                    ?? URL(fileURLWithPath: row["sourcePath"] as String)
+                let url = URL(fileURLWithPath: row["copyPath"] ?? row["sourcePath"])
                 let clipId: String? = row["clipId"]
                 let clipType = (row["clipType"] as String?).flatMap(ClipType.init(rawValue:))
                 var item = Item(relativePath: relativePath, probeURL: url, kind: kind,
