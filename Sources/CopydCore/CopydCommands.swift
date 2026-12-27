@@ -61,6 +61,9 @@ extension CopydServer {
         if mode == .offload, destinations.isEmpty {
             throw CopydError.badRequest("offload needs at least one destination")
         }
+        guard Set(destinations.map(\.path)).count == destinations.count else {
+            throw CopydError.badRequest("a destination is listed twice")
+        }
         for destination in destinations {
             do {
                 try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -87,7 +90,7 @@ extension CopydServer {
         // directory during creation, then discarded.
         let plans = self.plans
         let loadedPlan = try params.optionalString("planPath").map { path in
-            try plans.load(from: URL(fileURLWithPath: path))
+            try plans.load(from: URL(fileURLWithPath: path), destinations: destinations)
         }
         let planSource = loadedPlan.map { plans.source(planId: $0.planId) }
         defer { if let loadedPlan { plans.discard(planId: loadedPlan.planId) } }

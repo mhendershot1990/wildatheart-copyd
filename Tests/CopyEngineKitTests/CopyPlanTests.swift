@@ -34,11 +34,15 @@ final class CopyPlanTests: XCTestCase {
         }
     }
 
-    static var plan: DictionaryPlan {
+    private var plan: DictionaryPlan {
         var entries: [String: PlanDecision] = [:]
-        for path in redFiles { entries[path] = PlanDecision(action: .copy, targetFolder: "Footage/D03/A/A001") }
-        for path in wavFiles { entries[path] = PlanDecision(action: .copy, targetFolder: "Audio/Podcast/D03") }
-        for path in jpgFiles { entries[path] = PlanDecision(action: .skip) }
+        for path in Self.redFiles {
+            entries[path] = PlanDecision(action: .copy, targets: [dest.path: PlanTarget(folder: "Footage/D03/A/A001")])
+        }
+        for path in Self.wavFiles {
+            entries[path] = PlanDecision(action: .copy, targets: [dest.path: PlanTarget(folder: "Audio/Podcast/D03")])
+        }
+        for path in Self.jpgFiles { entries[path] = PlanDecision(action: .skip) }
         // rmdFile deliberately absent → registered only
         return DictionaryPlan(entries)
     }
@@ -53,7 +57,7 @@ final class CopyPlanTests: XCTestCase {
         let (engine, bundle) = try makeEngine()
         let jobId = try engine.createJob(
             source: card, destinations: [dest], label: "A001", targetFolderId: LibraryBundle.rootFolderID,
-            mode: .offload, plan: Self.plan
+            mode: .offload, plan: plan
         )
         try await engine.start(jobId: jobId)
         let state = try await engine.awaitJob(jobId: jobId)
@@ -88,7 +92,7 @@ final class CopyPlanTests: XCTestCase {
     func testIndexJobOnlyHashesInPlaceFiles() async throws {
         try Self.makeCard(at: card)
         let (engine, bundle) = try makeEngine()
-        var plan = Self.plan
+        var plan = plan
         for path in Self.wavFiles { plan.entries[path] = PlanDecision(action: .inPlace) }
         let jobId = try engine.createJob(
             source: card, destinations: [], label: "A001 in place", targetFolderId: LibraryBundle.rootFolderID,
@@ -104,10 +108,69 @@ final class CopyPlanTests: XCTestCase {
         XCTAssertEqual(paths, Self.wavFiles)
     }
 
-    func testTargetFolderValidation() {
-        XCTAssertNoThrow(try PlanDecision.validateTargetFolder("Footage/D03/A/A001"))
+    /// Each destination has its own path for a file, or doesn't get it.
+    func testEachDestinationHasItsOwnTree() async throws {
+        try Self.makeCard(at: card)
+        let shuttle = root.appendingPathComponent("shuttle", isDirectory: true)
+        let sound = root.appendingPathComponent("sound", isDirectory: true)
+        var entries: [String: PlanDecision] = [:]
+        for path in Self.redFiles {
+            entries[path] = PlanDecision(action: .copy, targets: [
+                dest.path: PlanTarget(folder: "Footage/A001"), shuttle.path: PlanTarget(folder: "A001"),
+            ])
+        }
+        for path in Self.wavFiles {
+            let name = (path as NSString).lastPathComponent
+            entries[path] = PlanDecision(action: .copy, targets: [sound.path: PlanTarget(folder: "Day 3", pathInFolder: name)])
+        }
+        let (engine, _) = try makeEngine()
+        let jobId = try engine.createJob(
+            source: card, destinations: [dest, shuttle, sound], label: "A001",
+            targetFolderId: LibraryBundle.rootFolderID, mode: .offload, plan: DictionaryPlan(entries)
+        )
+        try await engine.start(jobId: jobId)
+        let state = try await engine.awaitJob(jobId: jobId)
+        XCTAssertEqual(state, .completed)
+
+        XCTAssertEqual(files(under: dest), Self.redFiles.map { "Footage/A001/" + $0 })
+        XCTAssertEqual(files(under: shuttle), Self.redFiles.map { "A001/" + $0 })
+        XCTAssertEqual(files(under: sound), ["Day 3/a.WAV", "Day 3/b.WAV"])
+        let history = try MHLReader.readLatestGeneration(ascmhlFolder: sound.appendingPathComponent("Day 3/ascmhl"))
+        XCTAssertEqual(history.entries.map(\.relativePath), ["a.WAV", "b.WAV"])
+    }
+
+    /// A destination root can be a whole share: only the job's own folders are cleaned.
+    func testCrashRecoveryLeavesOtherFoldersAlone() async throws {
+        try Self.makeCard(at: card)
+        let (engine, bundle) = try makeEngine()
+        let jobId = try engine.createJob(
+            source: card, destinations: [dest], label: "A001", targetFolderId: LibraryBundle.rootFolderID,
+            mode: .offload, plan: plan
+        )
+        try await bundle.dbPool.write { db in
+            try db.execute(sql: "UPDATE copyJob SET state = 'running' WHERE id = ?", arguments: [jobId])
+        }
+        let ours = dest.appendingPathComponent("Audio/Podcast/D03/SOUND/a.WAV.copying")
+        let theirs = dest.appendingPathComponent("Other show/b.mov.copying")
+        for url in [ours, theirs] {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([1]).write(to: url)
+        }
+        _ = try await engine.recoverInterruptedJobs()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ours.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: theirs.path))
+    }
+
+    /// Every file under `folder`, except ASC-MHL.
+    private func files(under folder: URL) -> [String] {
+        let found = FileManager.default.enumerator(atPath: folder.path)?.compactMap { $0 as? String } ?? []
+        return found.filter { !$0.contains("ascmhl") && !($0 as NSString).pathExtension.isEmpty && !$0.hasSuffix(".RDC") }.sorted()
+    }
+
+    func testTargetValidation() {
+        XCTAssertNoThrow(try PlanTarget.validate("Footage/D03/A/A001"))
         for bad in ["/abs", "a/../b", "a//b", "./a", "a/", "a\\b"] {
-            XCTAssertThrowsError(try PlanDecision.validateTargetFolder(bad), bad)
+            XCTAssertThrowsError(try PlanTarget.validate(bad), bad)
         }
     }
 }

@@ -30,8 +30,8 @@ public enum ReportFormat: String, CaseIterable, Sendable {
 ///   the metadata NDJSON file so report queries can join clip metadata in
 ///   SQL, page by page, instead of holding every record in memory.
 ///   Re-imported whenever the file changes (size or mtime).
-/// - an index on `copyTask(jobId, targetBase, relativePath, id)` for the
-///   keyset-paged, path-ordered report queries.
+/// - indexes on `copyTask` for the keyset-paged report queries: ordered by
+///   folder then path for a whole job, by path for one target folder.
 public struct ReportStore: Sendable {
     let dbPool: DatabasePool
 
@@ -72,6 +72,7 @@ public struct ReportStore: Sendable {
                     modified REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS copydTask_report ON copyTask(jobId, targetBase, relativePath, id);
+                CREATE INDEX IF NOT EXISTS copydTask_path ON copyTask(jobId, relativePath, id);
                 """)
         }
     }

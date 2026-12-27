@@ -78,6 +78,8 @@ public struct JobReportFile: Sendable {
     public struct Destination: Sendable {
         public var state: String
         public var xxh64: String?
+        /// Path under this destination's root.
+        public var targetPath: String
     }
 
     public var taskId: String
@@ -96,7 +98,7 @@ public struct JobReportFile: Sendable {
     /// Destination id → state on that destination.
     public var destinations: [String: Destination]
 
-    /// Path under the destination root (the target for planned jobs).
+    /// Path under the root of its first destination, or in the reported folder.
     public var targetPath: String
     public var fileName: String { (relativePath as NSString).lastPathComponent }
     public var verifiedCopies: Int { destinations.values.filter { $0.state == "verified" }.count }
@@ -203,18 +205,32 @@ public struct JobReportSource: Sendable {
         self.scope = scope
     }
 
-    /// `t.jobId = ? [AND t.targetBase IS ?]`
-    private var whereClause: (sql: String, arguments: StatementArguments) {
-        if let base = scope.targetBase {
-            return ("t.jobId = ? AND t.targetBase IS ?", [jobId, base])
-        }
-        return ("t.jobId = ?", [jobId])
+    /// The job's tasks, each with one target: that at its first destination,
+    /// or, for one target folder, the one in that folder.
+    private var tasks: String {
+        guard let base = scope.targetBase else { return "copyTask t" }
+        let folder = base.map { "'" + $0.replacingOccurrences(of: "'", with: "''") + "'" } ?? "NULL"
+        return """
+            (SELECT t.id, t.jobId, t.fileId, t.relativePath, t.sizeBytes, t.state, t.attempt, t.sourceXXH64,
+                    t.extraHashes, t.errorMessage, t.failureKind, d.targetBase, d.pathInTarget
+             FROM copyTask t JOIN copyTaskDestination d ON d.taskId = t.id
+             WHERE d.destinationId = (SELECT MIN(x.destinationId) FROM copyTaskDestination x
+                                      WHERE x.taskId = t.id AND x.targetBase IS \(folder))) t
+            """
+    }
+
+    /// Every target folder of the job, across its destinations.
+    static func folders(jobId: String, _ db: Database) throws -> [String?] {
+        try String?.fetchAll(db, sql: """
+            SELECT DISTINCT d.targetBase FROM copyTaskDestination d
+            JOIN copyDestination cd ON cd.id = d.destinationId
+            WHERE cd.jobId = ? ORDER BY d.targetBase
+            """, arguments: [jobId])
     }
 
     // MARK: - Summary
 
     public func summary(ref: JSONObject = [:]) throws -> ReportSummary {
-        let (sql, args) = whereClause
         return try dbPool.read { db in
             guard let job = try CopyJobRecord.fetchOne(db, key: jobId) else {
                 throw CopydError.notFound("job \(jobId)")
@@ -226,8 +242,8 @@ public struct JobReportSource: Sendable {
             var files = 0, done = 0, failed = 0, pending = 0
             var bytes: Int64 = 0, doneBytes: Int64 = 0
             for row in try Row.fetchAll(db, sql: """
-                SELECT t.state, COUNT(*) AS n, TOTAL(t.sizeBytes) AS b FROM copyTask t WHERE \(sql) GROUP BY t.state
-                """, arguments: args) {
+                SELECT t.state, COUNT(*) AS n, TOTAL(t.sizeBytes) AS b FROM \(tasks) WHERE t.jobId = ? GROUP BY t.state
+                """, arguments: [jobId]) {
                 let n: Int = row["n"], b = Int64(row["b"] as Double)
                 files += n; bytes += b
                 switch row["state"] as String {
@@ -240,9 +256,9 @@ public struct JobReportSource: Sendable {
             var perDest: [String: (verified: Int, bytes: Int64, unverified: Int, unverifiedBytes: Int64, failed: Int)] = [:]
             for row in try Row.fetchAll(db, sql: """
                 SELECT d.destinationId, d.state, COUNT(*) AS n, TOTAL(t.sizeBytes) AS b
-                FROM copyTask t JOIN copyTaskDestination d ON d.taskId = t.id
-                WHERE \(sql) GROUP BY d.destinationId, d.state
-                """, arguments: args) {
+                FROM \(tasks) JOIN copyTaskDestination d ON d.taskId = t.id
+                WHERE t.jobId = ? GROUP BY d.destinationId, d.state
+                """, arguments: [jobId]) {
                 let id: String = row["destinationId"]
                 var entry = perDest[id] ?? (0, 0, 0, 0, 0)
                 switch row["state"] as String {
@@ -258,18 +274,16 @@ public struct JobReportSource: Sendable {
             }
 
             let clips = try Int.fetchOne(db, sql: """
-                SELECT COUNT(DISTINCT f.clipId) FROM copyTask t JOIN file f ON f.id = t.fileId WHERE \(sql)
-                """, arguments: args) ?? 0
-            let bases = try String?.fetchAll(db, sql: """
-                SELECT DISTINCT t.targetBase FROM copyTask t WHERE \(sql) ORDER BY t.targetBase
-                """, arguments: args)
+                SELECT COUNT(DISTINCT f.clipId) FROM \(tasks) JOIN file f ON f.id = t.fileId WHERE t.jobId = ?
+                """, arguments: [jobId]) ?? 0
+            let bases = try scope.targetBase.map { [$0] } ?? Self.folders(jobId: jobId, db)
 
             var metadataCounts: [String: Int] = [:]
             for row in try Row.fetchAll(db, sql: """
                 SELECT m.status, COUNT(*) AS n FROM copydReportMetadata m
-                WHERE m.jobId = ? AND m.path IN (SELECT t.relativePath FROM copyTask t WHERE \(sql))
+                WHERE m.jobId = ? AND m.path IN (SELECT t.relativePath FROM \(tasks) WHERE t.jobId = ?)
                 GROUP BY m.status
-                """, arguments: [jobId] + args) {
+                """, arguments: [jobId, jobId]) {
                 metadataCounts[(row["status"] as String?) ?? "unknown"] = row["n"]
             }
 
@@ -343,7 +357,7 @@ public struct JobReportSource: Sendable {
                 SELECT t.id, t.relativePath, t.targetBase, \(CopyTaskRecord.targetPathSQL) AS target, t.sizeBytes, t.state, t.attempt, t.sourceXXH64,
                        t.extraHashes, t.errorMessage, t.failureKind, f.mediaKind, c.name AS clipName,
                        \(ReportMetadata.columns)
-                FROM copyTask t
+                FROM \(tasks)
                 LEFT JOIN file f ON f.id = t.fileId
                 LEFT JOIN clip c ON c.id = f.clipId
                 LEFT JOIN copydReportMetadata m ON m.jobId = t.jobId AND m.path = t.relativePath
@@ -376,11 +390,12 @@ public struct JobReportSource: Sendable {
             for (i, row) in rows.enumerated() { index[row.taskId] = i }
             let placeholders = Array(repeating: "?", count: rows.count).joined(separator: ",")
             for dest in try Row.fetchAll(db, sql: """
-                SELECT taskId, destinationId, state, destXXH64 FROM copyTaskDestination WHERE taskId IN (\(placeholders))
+                SELECT d.taskId, d.destinationId, d.state, d.destXXH64, \(CopyTaskDestinationRecord.targetPathSQL) AS target
+                FROM copyTaskDestination d JOIN copyTask t ON t.id = d.taskId WHERE d.taskId IN (\(placeholders))
                 """, arguments: StatementArguments(rows.map(\.taskId))) {
                 guard let i = index[dest["taskId"] as String] else { continue }
                 rows[i].destinations[dest["destinationId"] as String] =
-                    .init(state: dest["state"], xxh64: dest["destXXH64"])
+                    .init(state: dest["state"], xxh64: dest["destXXH64"], targetPath: dest["target"])
             }
             return rows
         }
@@ -391,7 +406,6 @@ public struct JobReportSource: Sendable {
     /// Clips and loose video/audio files (stills and sidecars are only
     /// counted per folder). `limit`: stop after that many items.
     public func forEachMediaItem(limit: Int? = nil, _ body: (ReportMediaItem) throws -> Void) throws {
-        let (sql, args) = whereClause
         try dbPool.read { db in
             let cursor = try Row.fetchCursor(db, sql: """
                 WITH items AS (
@@ -402,10 +416,10 @@ public struct JobReportSource: Sendable {
                            SUM(t.state = 'done') AS done, SUM(t.state = 'failed') AS failed,
                            SUM(EXISTS (SELECT 1 FROM copyTaskDestination d
                                        WHERE d.taskId = t.id AND d.state = 'written')) AS unverified
-                    FROM copyTask t
+                    FROM \(tasks)
                     JOIN file f ON f.id = t.fileId
                     LEFT JOIN clip c ON c.id = f.clipId
-                    WHERE \(sql) AND (f.clipId IS NOT NULL OR f.mediaKind IN ('video', 'audio'))
+                    WHERE t.jobId = ? AND (f.clipId IS NOT NULL OR f.mediaKind IN ('video', 'audio'))
                     GROUP BY t.targetBase, COALESCE(f.clipId, t.id)
                 )
                 SELECT items.*, \(ReportMetadata.columns)
@@ -414,7 +428,7 @@ public struct JobReportSource: Sendable {
                 LEFT JOIN copydReportMetadata mc ON mc.jobId = ? AND mc.clipId = items.clipId
                 ORDER BY items.base, items.firstPath
                 LIMIT ?
-                """, arguments: args + [jobId, jobId, limit ?? -1])
+                """, arguments: [jobId, jobId, jobId, limit ?? -1])
             while let row = try cursor.next() {
                 let firstPath: String = row["firstPath"]
                 let stem = ((firstPath as NSString).lastPathComponent as NSString).deletingPathExtension
@@ -429,30 +443,28 @@ public struct JobReportSource: Sendable {
     }
 
     public func mediaItemCount() throws -> Int {
-        let (sql, args) = whereClause
         return try dbPool.read { db in
             try Int.fetchOne(db, sql: """
                 SELECT COUNT(*) FROM (
-                    SELECT 1 FROM copyTask t JOIN file f ON f.id = t.fileId
-                    WHERE \(sql) AND (f.clipId IS NOT NULL OR f.mediaKind IN ('video', 'audio'))
+                    SELECT 1 FROM \(tasks) JOIN file f ON f.id = t.fileId
+                    WHERE t.jobId = ? AND (f.clipId IS NOT NULL OR f.mediaKind IN ('video', 'audio'))
                     GROUP BY t.targetBase, COALESCE(f.clipId, t.id)
                 )
-                """, arguments: args) ?? 0
+                """, arguments: [jobId]) ?? 0
         }
     }
 
     /// Per (target folder, card directory) totals, at most `limit` folders.
     public func folders(limit: Int) throws -> (folders: [ReportFolder], total: Int) {
-        let (sql, args) = whereClause
         return try dbPool.read { db in
             db.add(function: Self.dirname)
             let grouped = """
                 SELECT t.targetBase AS base, copyd_dirname(\(CopyTaskRecord.pathInTargetSQL)) AS dir, COUNT(*) AS files,
                        TOTAL(t.sizeBytes) AS bytes, SUM(t.state = 'done') AS done, SUM(t.state = 'failed') AS failed
-                FROM copyTask t WHERE \(sql) GROUP BY base, dir
+                FROM \(tasks) WHERE t.jobId = ? GROUP BY base, dir
                 """
-            let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM (\(grouped))", arguments: args) ?? 0
-            let folders = try Row.fetchAll(db, sql: grouped + " ORDER BY base, dir LIMIT ?", arguments: args + [limit])
+            let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM (\(grouped))", arguments: [jobId]) ?? 0
+            let folders = try Row.fetchAll(db, sql: grouped + " ORDER BY base, dir LIMIT ?", arguments: [jobId, limit])
                 .map { row in
                     ReportFolder(targetBase: row["base"], directory: row["dir"], files: row["files"],
                                  bytes: Int64(row["bytes"] as Double), done: row["done"], failed: row["failed"])
@@ -463,13 +475,12 @@ public struct JobReportSource: Sendable {
 
     /// Failed tasks, at most `limit`.
     public func failures(limit: Int) throws -> [JobReportFile] {
-        let (sql, args) = whereClause
         return try dbPool.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT t.id, t.relativePath, t.targetBase, \(CopyTaskRecord.targetPathSQL) AS target, t.sizeBytes, t.state, t.attempt, t.errorMessage, t.failureKind
-                FROM copyTask t WHERE \(sql) AND t.state = 'failed'
+                FROM \(tasks) WHERE t.jobId = ? AND t.state = 'failed'
                 ORDER BY t.targetBase, t.relativePath LIMIT ?
-                """, arguments: args + [limit]).map { row in
+                """, arguments: [jobId, limit]).map { row in
                 JobReportFile(
                     taskId: row["id"], relativePath: row["relativePath"], targetBase: row["targetBase"],
                     sizeBytes: row["sizeBytes"], state: row["state"], attempt: row["attempt"],

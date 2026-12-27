@@ -397,6 +397,11 @@ def cmd_scan(c: Copyd, args) -> int:
     return 0
 
 
+def copy_entry(path: str, folder: str | None, dests: list[str]) -> dict:
+    target = f"{folder}/{path}" if folder else path
+    return {"path": path, "action": "copy", "targets": {os.path.abspath(d): target for d in dests}}
+
+
 def cmd_plan(c: Copyd, args) -> int:
     r = c.request("scan", source=os.path.abspath(args.source))
     routes = []
@@ -417,13 +422,13 @@ def cmd_plan(c: Copyd, args) -> int:
             else:
                 for glob, folder in routes:
                     if fnmatch.fnmatch(name.lower(), glob.lower()):
-                        entry = {"path": path, "action": "copy", "targetFolder": folder}
+                        entry = copy_entry(path, folder, args.dest)
                         break
             if entry is None:
-                entry = {"path": path, "action": "copy"}
-                if args.default_folder:
-                    entry["targetFolder"] = args.default_folder
-            key = entry["action"] + (f" -> {entry['targetFolder']}" if entry.get("targetFolder") else "")
+                folder = args.default_folder
+                entry = copy_entry(path, folder, args.dest)
+            copied = entry["action"] == "copy"
+            key = f"copy -> {folder or 'destination root'}" if copied else entry["action"]
             counts[key] = counts.get(key, 0) + 1
             out.write(json.dumps(entry) + "\n")
     say(f"plan for {r['fileCount']} files written to {args.output}")
@@ -569,6 +574,7 @@ def main(argv=None) -> int:
     s = sub.add_parser("plan", help="write a copy plan (NDJSON) from a scan using simple filename rules")
     s.add_argument("source")
     s.add_argument("-o", "--output", required=True)
+    s.add_argument("--dest", action="append", required=True, help="the destinations the plan will be used with")
     s.add_argument("--skip", action="append", default=[], metavar="GLOB", help="skip files matching (case-insensitive)")
     s.add_argument("--route", action="append", default=[], metavar="GLOB=FOLDER", help="copy matches into FOLDER")
     s.add_argument("--default-folder", help="target folder for everything else (default: destination root)")

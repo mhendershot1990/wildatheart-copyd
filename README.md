@@ -100,7 +100,7 @@ python3 $T offload /Volumes/A001 --dest /tmp/a/A001 --overwrite     # replace fi
 python3 $T verify <jobId>          # re-hash a job's copies;  verify <dest folder> checks its ascmhl/
 python3 $T report <jobId> --pdf --csv --ale [--next-to-mhl]
 python3 $T plan /Volumes/A001 -o plan.ndjson --skip '*.jpg' --route '*.wav=01_ORIGINALS/AUDIO' \
-        --default-folder 01_ORIGINALS/VIDEO && python3 $T offload /Volumes/A001 --dest … --plan plan.ndjson
+        --default-folder 01_ORIGINALS/VIDEO --dest … && python3 $T offload /Volumes/A001 --dest … --plan plan.ndjson
 python3 $T jobs | status | job <id> | retry <id> | cancel <id> | probe <id>
 ```
 
@@ -311,10 +311,11 @@ NDJSON:
 
 1. A header: job, source, hash algorithms, verify mode, destinations, `externalRef`.
 2. One line per file:
-   `{"path", "size", "state", "attempt", "source": {algo: hash}, "destinations": {destId: {"state", "xxh64"}}, "error"?, "failureKind"?}`
+   `{"path", "size", "state", "attempt", "source": {algo: hash}, "destinations": {destId: {"state", "target", "xxh64"}}, "error"?, "failureKind"?}`
    A destination's `state` is `pending`, `written` (copied with verify mode
    `none`, **not verified**), `verified` or `failed`. `xxh64` is the hash read
-   back from that copy, so a `written` one has none.
+   back from that copy, so a `written` one has none. `target` is its path under
+   that destination's root. A destination that doesn't get the file isn't listed.
 3. A footer: `{"summary": {"files", "done", "failed", "pending", "bytesDone"}}`
 
 It is written from a database cursor, so memory use doesn't depend on how many
@@ -328,34 +329,35 @@ the plan per clip from its copy rules, and the launcher writes it to an NDJSON
 file and passes `planPath` to `startJob`:
 
 ```jsonc
-{"path": "A001_C001.RDC/A001_C001_001.R3D", "action": "copy", "targetFolder": "Footage/D03/A/A001"}
-{"path": "SOUND/a.WAV", "action": "copy", "target": "Audio/Podcast/D03/SOUND/a.WAV"}   // same thing, as a full target
-{"path": "Graphics/Logos/v2/logo.png", "action": "copy", "target": "Graphics/logo.png"}   // without its source folders
+{"path": "SOUND/a.WAV", "action": "copy", "targets": {
+   "/Volumes/NAS": "Audio/Podcast/D03/SOUND/a.WAV",      // keeps its source folders
+   "/Volumes/SHUTTLE": "A001/a.WAV"}}                    // without them
 {"path": "DCIM/1.JPG", "action": "skip"}
 ```
 
 **`action`:**
-- `copy` with `targetFolder`: written to `<destination root>/<targetFolder>/<path>`,
-  so the card's folder structure stays intact under the target folder.
-- `copy` with `target`: written to `<destination root>/<target>`. It may drop
-  source folders but must keep the file's name. The target folder is then
-  `target` without the part it shares with the end of `path`.
+- `copy`: written to `<destination root>/<target>` at each destination in
+  `targets`, all from one read of the source. The keys are the job's
+  `destinations`; one that is left out doesn't get the file. A target may drop
+  source folders but must keep the file's name. Its target folder is the target
+  without the part it shares with the end of `path`.
 - `skip`: registered only.
 - `in_place`: becomes a hash-only task, but only in an `index` job.
 
 **Other rules:**
 - A file missing from the plan is registered only, and is counted as
   `unplannedFiles`.
-- Lines without `path` are ignored. A bad action or target folder (absolute,
-  `..`, empty segments) rejects the whole `startJob`, and so do two files with
-  the same target (upper and lower case count as the same).
+- Lines without `path` are ignored. A bad action or target (absolute, `..`,
+  empty segments, an unknown destination) rejects the whole `startJob`, and so
+  do two files with the same target (upper and lower case count as the same).
 - The plan is loaded into the database and looked up one folder at a time, so
   plan size doesn't affect memory.
 
 **What changes for a planned job:**
 - `startJob` returns
   `plan: {entries, registeredFiles, taskFiles, notCopied, unplannedFiles, …}`.
-- Transfer-log lines carry `target`.
+- A destination root can be a whole share: crash recovery and cancel only look
+  in the folders the job was writing to.
 - Each target folder gets its own ASC-MHL history (`<targetFolder>/ascmhl`),
   with paths relative to that folder (none with verify mode `none`).
 
@@ -372,9 +374,9 @@ one job:
   first 2,500), folders (first 1,000) and, **only for jobs of up to 2,000
   files**, every file with its xxh64 and per-destination state. Bigger jobs are
   summarised per clip and per folder; the page says what was left out.
-- **CSV**: every file — target path, card path, size, state, failure kind and
+- **CSV**: every file — target path (at its first destination), card path, size, state, failure kind and
   error, clip, probed metadata, one column per hash algorithm, verified copies,
-  then `state@<root>` / `xxh64@<root>` per destination.
+  then `state@<root>` / `path@<root>` / `xxh64@<root>` per destination.
 - **ALE** (Avid): one row per clip or loose video/audio file — Name, Tape
   (probed reel, else the card's), Start, End, Duration, Source File (target
   path), Codec, Resolution, Frame Rate, Camera, Files, Copy Status. Durations

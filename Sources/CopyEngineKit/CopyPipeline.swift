@@ -9,6 +9,10 @@ import Darwin
 struct CopyDestinationTarget: Sendable {
     let destinationId: String
     let rootPath: String
+    /// The file's path under `rootPath`.
+    let relativePath: String
+
+    var finalURL: URL { URL(fileURLWithPath: rootPath).appendingPathComponent(relativePath) }
 }
 
 /// Per-destination outcome of a copy+verify pass.
@@ -115,7 +119,6 @@ enum CopyPipelineError: Error {
 enum CopyPipeline {
     static func copyAndVerify(
         sourcePath: String,
-        relativePath: String,
         destinations: [CopyDestinationTarget],
         hashAlgorithms: [HashAlgorithm],
         verifyMode: VerifyMode,
@@ -191,7 +194,7 @@ enum CopyPipeline {
         // first. Every return below leaves no backup behind (see `placed`).
         var notes: [String] = []
         for target in destinations {
-            let finalURL = URL(fileURLWithPath: target.rootPath).appendingPathComponent(relativePath)
+            let finalURL = target.finalURL
             if let note = ExistingTargets.restoreBackup(for: finalURL, tag: existingTargets.backupTag) {
                 notes.append(note)
             }
@@ -203,8 +206,7 @@ enum CopyPipeline {
         var resumeOffset: Int64 = 0
         if let resume, resume.offset > 0, !destinations.isEmpty {
             let partialsLongEnough = destinations.allSatisfy { target in
-                let temp = URL(fileURLWithPath: target.rootPath).appendingPathComponent(relativePath)
-                    .appendingPathExtension("copying")
+                let temp = target.finalURL.appendingPathExtension("copying")
                 let size = (try? fm.attributesOfItem(atPath: temp.path)[.size] as? NSNumber)?.int64Value ?? -1
                 return size >= resume.offset
             }
@@ -218,7 +220,7 @@ enum CopyPipeline {
         }
 
         for target in destinations {
-            let finalURL = URL(fileURLWithPath: target.rootPath).appendingPathComponent(relativePath)
+            let finalURL = target.finalURL
             let tempURL = finalURL.appendingPathExtension("copying")
 
             // Refuse early — before a single byte is written — when something

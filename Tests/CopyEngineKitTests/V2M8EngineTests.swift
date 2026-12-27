@@ -154,13 +154,12 @@ final class V2M8EngineTests: XCTestCase {
         for i in 0..<3 {
             let root = try makeTempDir().appendingPathComponent("dest\(i)", isDirectory: true)
             destRoots.append(root)
-            targets.append(CopyDestinationTarget(destinationId: "d\(i)", rootPath: root.path))
+            targets.append(CopyDestinationTarget(destinationId: "d\(i)", rootPath: root.path, relativePath: "bigfile.bin"))
         }
 
         let config = CopyEngineConfig(chunkSize: 8 * 1024 * 1024)
         let outcome = CopyPipeline.copyAndVerify(
             sourcePath: sourcePath,
-            relativePath: "bigfile.bin",
             destinations: targets,
             hashAlgorithms: [.xxh64],
             verifyMode: .standard,

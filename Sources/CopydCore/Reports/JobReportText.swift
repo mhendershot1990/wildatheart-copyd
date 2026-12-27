@@ -39,7 +39,8 @@ struct TextSink {
 /// failureKind, error, mediaKind, clip, format, codec, resolution, fps,
 /// durationSeconds, durationFrames, startTimecode, reel, camera,
 /// metadataStatus, <one per job hash algorithm>, verifiedCopies`, then per
-/// destination `state@<root>` and `xxh64@<root>`.
+/// destination `state@<root>`, `path@<root>` and `xxh64@<root>` (blank where
+/// the plan doesn't send the file).
 enum JobReportCSV {
     static func write(source: JobReportSource, summary: ReportSummary, to url: URL) throws {
         var header = [
@@ -50,7 +51,7 @@ enum JobReportCSV {
         header += summary.hashAlgos
         header.append("verifiedCopies")
         for dest in summary.destinations {
-            header += ["state@\(dest.rootPath)", "xxh64@\(dest.rootPath)"]
+            header += ["state@\(dest.rootPath)", "path@\(dest.rootPath)", "xxh64@\(dest.rootPath)"]
         }
 
         try TextSink.writing(to: url) { sink in
@@ -69,7 +70,7 @@ enum JobReportCSV {
                     fields.append(String(row.verifiedCopies))
                     for dest in summary.destinations {
                         let state = row.destinations[dest.id]
-                        fields += [state?.state ?? "", state?.xxh64 ?? ""]
+                        fields += [state?.state ?? "", state?.targetPath ?? "", state?.xxh64 ?? ""]
                     }
                     try sink.write(line(fields))
                 }
