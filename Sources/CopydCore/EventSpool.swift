@@ -66,5 +66,6 @@ public enum CopydVersion {
     public static let protocolVersion = "wah-copyd/1"
     public static let transferLogSchema = "wah-transfer-log/1"
     public static let manifestSchema = "wah-manifest/1"
+    public static let clipsSchema = "wah-clips/1"
     public static let metadataSchema = "wah-metadata/1"
 }

@@ -72,6 +72,23 @@ final class CopydServerTests: XCTestCase {
         XCTAssertEqual(lines[2]["clip"] as? String, "A001_C001")
     }
 
+    func testGroupSortsAScanIntoClips() async throws {
+        let collector = LineCollector()
+        let server = try await openServer(collector)
+        let scan = try await server.request(collector, id: "s", cmd: "scan", params: ["source": fixture.card.path])
+        let manifest = try XCTUnwrap(scan.result["manifestPath"] as? String)
+        let grouped = try await server.request(collector, id: "g", cmd: "group", params: ["manifestPath": manifest])
+        XCTAssertEqual(grouped.result["formats"] as? [String], ["red"])
+        let text = try String(contentsOfFile: try XCTUnwrap(grouped.result["clipsPath"] as? String), encoding: .utf8)
+        let lines = try text.split(separator: "\n").map { try JSONLine.decode(String($0)) }
+        XCTAssertEqual(lines.first?["schema"] as? String, CopydVersion.clipsSchema)
+        let clip = try XCTUnwrap(lines.first { $0["name"] as? String == "A001_C001" })
+        let files = try XCTUnwrap(clip["files"] as? [JSONObject])
+        XCTAssertEqual(files.first?["role"] as? String, "sidecar", "the .RMD")
+        XCTAssertTrue(files.allSatisfy { ($0["size"] as? Int ?? 0) > 0 })
+        XCTAssertNotNil(lines.last?["cardFiles"])
+    }
+
     /// Neither a scan nor a copy may go ahead without the files in a folder it can't open.
     func testUnreadableFolderFailsScanAndStartJob() async throws {
         let fm = FileManager.default
