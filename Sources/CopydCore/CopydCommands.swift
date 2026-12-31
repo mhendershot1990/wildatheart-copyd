@@ -47,6 +47,11 @@ extension CopydServer {
         return result.json
     }
 
+    func group(_ params: Params) async throws -> JSONObject {
+        let manifest = URL(fileURLWithPath: try params.string("manifestPath"))
+        return try await Task.detached(priority: .userInitiated) { try ClipList.write(manifest: manifest) }.value
+    }
+
     func startJob(_ params: Params) async throws -> JSONObject {
         let mode: JobMode = try params.enumValue("mode", default: .offload)
         guard mode == .offload || mode == .index else {

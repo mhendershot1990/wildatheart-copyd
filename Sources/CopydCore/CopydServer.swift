@@ -172,6 +172,7 @@ public actor CopydServer {
         case "hello": return hello()
         case "status": return try await status()
         case "scan": return try await scan(params)
+        case "group": return try await group(params)
         case "startJob": return try await startJob(params)
         case "pause": return try await control(params) { await $0.pause(jobId: $1) }
         case "cancel": return try await control(params) { await $0.cancel(jobId: $1) }

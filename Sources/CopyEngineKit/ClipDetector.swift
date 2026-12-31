@@ -59,7 +59,7 @@ public enum ClipDetector {
     /// image sequence, per the milestone spec. Below this, files are left
     /// loose (`clipId == nil`) rather than becoming a degenerate 1- or 2-frame
     /// "clip".
-    private static let minimumSequenceFrameCount = 3
+    static let minimumSequenceFrameCount = 3
 
     // The patterns and rules below mirror the wildatheart server's
     // `clip_grouping/sequences.py` exactly (DOTTED, ANY_SEPARATOR,
@@ -249,7 +249,11 @@ public enum ClipDetector {
     ) -> (base: String, digits: String)? {
         guard frameExtensions.contains(ext.lowercased()), fileName.count > ext.count + 1 else { return nil }
         let stem = String(fileName.dropLast(ext.count + 1))
-        return split(stem, sequenceStemPattern) ?? split(stem, frameStemPattern)
+        return splitFrame(stem)
+    }
+
+    static func splitFrame(_ stem: String) -> (base: String, digits: String)? {
+        split(stem, sequenceStemPattern) ?? split(stem, frameStemPattern)
     }
 
     private static func split(_ stem: String, _ pattern: NSRegularExpression) -> (base: String, digits: String)? {
@@ -265,7 +269,7 @@ public enum ClipDetector {
     /// The clip name for a grouping base: drops a trailing frame-range token
     /// (`NAME.[1183404-1183918]` → `NAME`) and a trailing
     /// separator (`shot-` → `shot`). Falls back to the base itself.
-    private static func displayName(base: String) -> String {
+    static func displayName(base: String) -> String {
         let range = NSRange(base.startIndex..<base.endIndex, in: base)
         let stripped = rangeTokenPattern.stringByReplacingMatches(in: base, range: range, withTemplate: "")
             .trimmingCharacters(in: CharacterSet(charactersIn: "._- "))

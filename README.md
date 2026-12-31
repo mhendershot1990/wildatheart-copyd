@@ -180,6 +180,7 @@ Requests are handled concurrently, so match responses to requests by `id`.
 | `hello` | none | protocol, version, home, spool, pid, supported hash algorithms, `reportFormats` |
 | `status` | none | queue order, active jobs, number of spool files waiting |
 | `scan` | `source`, `filter?`, `frameExtensions?` (see "Frame sequences") | summary: `fileCount`, `totalBytes`, `clipCount`, `vendor`, `reelName`, `isCameraCard`, `kinds`, `manifestPath`. The file list stays in the NDJSON manifest; it never goes over the pipe. |
+| `group` | `manifestPath` (from `scan`) | `{clipsPath, formats, groupCount}`: the files sorted into clips with their sidecars (see "Clips") |
 | `startJob` | `source`, `destinations[]`, `label`, `mode?` (`offload`, `index`), `planPath?` (see "Copy plans"), `hashAlgos?`, `verifyMode?` (`none`, `standard`, `paranoid`; default `standard`; see "Verify modes"), `maxRetries?` (default 2), `preserveAttributes?` (`none`, `datesPerms`, `full`), `filter?` (`include[]`, `exclude[]`, `skipHidden`), `ejectSourceWhenDone?`, `overwrite?` (default false; see "Existing target files"), `frameExtensions?` (see "Frame sequences"), `externalRef?`, `metadata?`, `reports?` (`["pdf", "csv", "ale"]`, default none; see "Reports"), `start?` (default true) | job detail, including destination ids |
 | `pause`, `resume`, `cancel` | `jobId` | job detail |
 | `retry` | `jobId` (a paused, suspended or failed job) | job detail. Only failed and unfinished files run again. |
@@ -245,6 +246,24 @@ A copy that doesn't match is removed and fails with `failureKind`
 
 **A copy made with `none` is never reported as verified.** Its job still ends
 `completed`, but the job writes no ASC-MHL, and reports say "Copied, not verified".
+
+### Clips
+
+`group` sorts a scan's files into clips. It knows RED, Sony XAVC, Sony X-OCN,
+Canon, BRAW and ARRIRAW cards, image sequences, and single video, audio and still
+files. One source can mix them. The rules are in `CameraRules.swift`; a new camera
+is a new rule there. The result is an NDJSON file next to the manifest (`wah-clips/1`):
+
+1. `{"schema", "formats"}`
+2. one line per clip: `{"name", "rule", "files": [{"path", "size", "role"}]}`. `rule` is
+   the camera format, `sequence`, `generic`, `package` (a Mac package, e.g. a Final Cut
+   library) or `file` (anything that isn't a clip). `role` is `essence`, `audio`, `still`,
+   `sidecar` or `other`. Names are unique.
+3. `{"cardFiles", "clutter"}`: the card's own index files and thumbnails, and
+   Finder or Windows leftovers. Every scanned file is in exactly one place.
+
+The frame list below doesn't affect it. The clip hint in the manifest is older and
+only knows RED and image sequences.
 
 ### Frame sequences
 
